@@ -1,0 +1,29 @@
+// Generated using `moon info`, DON'T EDIT IT
+package "moonharbor/platform/viewer"
+
+import {
+  "moonbitlang/core/json",
+  "moonharbor/platform/engine",
+}
+
+// Values
+pub fn render(String, Array[(Trial, String)]) -> String
+
+// Errors
+
+// Types and methods
+#derive(@json.FromJson, @json.ToJson)
+pub(all) struct Trial {
+  version : Int32
+  id : String
+  agent : String
+  task : String
+  image : String
+  elapsed_ms : UInt64
+  outcome : @engine.Outcome
+  error : String
+}
+
+// Type aliases
+
+// Traits

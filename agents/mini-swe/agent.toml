@@ -1,0 +1,3 @@
+version = 1
+image = "mini-swe:0.3.0"
+runtime = "moonbit-native"

@@ -1,0 +1,1 @@
+Fix merge_intervals in intervals.py. It should merge overlapping or touching closed intervals, including nested intervals, return sorted tuples, and leave the input list unchanged. Run python -m unittest to verify. Do not change the tests.

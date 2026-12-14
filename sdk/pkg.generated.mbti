@@ -1,0 +1,42 @@
+// Generated using `moon info`, DON'T EDIT IT
+package "moonharbor/platform/sdk"
+
+import {
+  "moonbitlang/core/json",
+}
+
+// Values
+pub fn decode(String) -> Action raise
+
+pub fn respond(String, (Request) -> Action) -> String raise
+
+// Errors
+
+// Types and methods
+#derive(Eq)
+pub(all) enum Action {
+  Shell(String)
+  Model(String)
+  Finish(String)
+}
+pub fn Action::encode(Self) -> String
+
+#derive(@json.FromJson, @json.ToJson)
+pub(all) struct Request {
+  version : Int32
+  episode : String
+  instruction : String
+  history : Array[Turn]
+}
+
+#derive(@json.FromJson, @json.ToJson)
+pub(all) struct Turn {
+  kind : String
+  input : String
+  output : String
+  code : Int32
+}
+
+// Type aliases
+
+// Traits

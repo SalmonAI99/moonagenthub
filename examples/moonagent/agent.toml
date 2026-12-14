@@ -1,0 +1,3 @@
+version = 1
+image = "moonagent:0.3.0"
+runtime = "moonbit-native"

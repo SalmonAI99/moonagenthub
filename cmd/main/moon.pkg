@@ -1,0 +1,15 @@
+import {
+  "mizchi/admiral",
+  "moonbitlang/core/argparse",
+  "moonharbor/platform/engine",
+  "moonharbor/platform/viewer",
+  "moonbitlang/async",
+  "moonbitlang/async/fs",
+  "moonbitlang/async/process",
+  "moonbitlang/core/env",
+  "moonbitlang/core/encoding/hex",
+  "moonbitlang/core/json",
+  "moonbit-community/toml",
+}
+
+pkgtype(kind: "executable")

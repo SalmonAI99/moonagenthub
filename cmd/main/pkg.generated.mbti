@@ -1,0 +1,30 @@
+// Generated using `moon info`, DON'T EDIT IT
+package "moonharbor/platform/cmd/main"
+
+import {
+  "moonbitlang/core/json",
+}
+
+// Values
+
+// Errors
+
+// Types and methods
+#derive(@json.ToJson)
+type Agent
+
+#derive(@json.ToJson)
+type Config
+
+#derive(@json.FromJson, @json.ToJson)
+type Release
+
+#derive(@json.ToJson)
+type Task
+
+#derive(@json.ToJson)
+type Transport
+
+// Type aliases
+
+// Traits

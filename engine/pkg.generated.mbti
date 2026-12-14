@@ -1,0 +1,32 @@
+// Generated using `moon info`, DON'T EDIT IT
+package "moonharbor/platform/engine"
+
+import {
+  "moonbitlang/core/json",
+}
+
+// Values
+pub async fn schedule(Int32, Int32, async (Int32) -> Unit) -> Unit
+
+pub async fn trial(async () -> Int32, async () -> Score) -> Outcome
+
+// Errors
+
+// Types and methods
+#derive(@json.FromJson, @json.ToJson)
+pub(all) struct Outcome {
+  reason : String
+  steps : Int32
+  score : Score
+}
+
+#derive(@json.FromJson, @json.ToJson)
+pub(all) struct Score {
+  passed : Bool
+  reward : Double
+  detail : String
+}
+
+// Type aliases
+
+// Traits
