@@ -1,7 +1,11 @@
 ///|
-fn jobs_root() -> String {
-  @env.get_env_var("MOONHARBOR_JOBS").unwrap_or(".moonharbor/jobs")
-}
+using @runner {type Config, type Agent}
+
+///|
+using @generic {manifest}
+
+///|
+using @docker {docker, checked, resolve_image}
 
 ///|
 /// Parse first, then dispatch async work outside Admiral's synchronous callbacks.
@@ -22,10 +26,10 @@ async fn cli(args : ArrayView[String]) -> Unit {
   let json = ctx.get_bool("json")
   let job = ctx.get_string("job")
   match cmd {
-    "jobs" => jobs(json)
-    "show" => show_job(job.unwrap_or("latest"), json)
-    "trace" => trace(ctx.get_string("trial"), job, json)
-    "view" => view(job_path(job.unwrap_or("latest")), false)
+    "jobs" => @terminal.jobs(json)
+    "show" => @terminal.show_job(job.unwrap_or("latest"), json)
+    "trace" => @terminal.trace(ctx.get_string("trial"), job, json)
+    "view" => view(@terminal.job_path(job.unwrap_or("latest")), false)
     "run" | "compare" | "rollout" => {
       let cfg = config(ctx)
       if cmd == "compare" && cfg.agents.length() < 2 {

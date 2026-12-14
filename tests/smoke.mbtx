@@ -1,0 +1,263 @@
+----
+import {
+  "moonbitlang/core/async",
+  "moonbitlang/core/async/fs",
+  "moonbitlang/core/async/http",
+  "moonbitlang/core/async/process",
+  "moonbitlang/core/async/socket",
+  "moonbitlang/core/encoding/utf8",
+  "moonbitlang/core/json",
+}
+----
+
+///|
+/// The stub makes no external requests. Two replies solve the greeting task.
+async fn stub(req : @http.RequestHeader, conn : @http.ServerConnection) -> Unit {
+  assert_eq(req.path, "/v1/chat/completions")
+  let body = @json.parse(@utf8.decode(conn.read_all()))
+  guard body is { "messages": [.., { "content": String(prompt), .. }], .. } else {
+    fail("missing chat prompt")
+  }
+  assert_true(prompt.has_prefix("You are a software maintenance agent"))
+  let reply = if prompt.contains("$ echo ") {
+    "DONE"
+  } else {
+    "```sh\necho 'Hello, MoonBit!' > greeting.txt\n```"
+  }
+  let response : Json = {
+    "choices": [
+      { "index": 0, "message": { "role": "assistant", "content": reply } },
+    ],
+  }
+  conn.send_response(200, "OK", extra_headers={
+    "Content-Type": "application/json",
+  })
+  conn.write(@utf8.encode(response.stringify()))
+}
+
+///|
+async fn cli(
+  vars : Map[String, String],
+  args : Array[String],
+  expect_failure~ : Bool = false,
+) -> String {
+  let res = @async.with_timeout(if expect_failure { 25000 } else { 420000 }, () => {
+    @process.run("./moonharbor", args, extra_env=vars, stdout=Collect, accepted_exit_code=_ => {
+      true
+    })
+  })
+  let text = res.stdout_text()
+  guard (res.exit_code != 0) == expect_failure else { fail(text) }
+  text
+}
+
+///|
+async fn run(
+  vars : Map[String, String],
+  args : Array[String],
+  expect_failure~ : Bool = false,
+) -> String {
+  let text = cli(vars, args, expect_failure~)
+  println(text.trim())
+  for line in text.split("\n") {
+    if line.strip_prefix("Report: ") is Some(file) &&
+      file.strip_suffix("/index.html") is Some(root) {
+      return root.to_owned()
+    }
+  }
+  fail("missing report")
+}
+
+///|
+async fn read(path : String) -> Json {
+  @json.parse(@fs.read_text(path))
+}
+
+///|
+async fn compare_and_export(vars : Map[String, String]) -> Unit {
+  let job = run(vars, [
+    "compare", "-a", "oracle", "-a", "nop", "-d", "examples/tasks", "-n", "4",
+  ])
+  assert_true(
+    read(job + "/summary.json")
+    is { "version": 1, "total": 4, "passed": 2, "failed": 2, "errors": 0, .. },
+  )
+  let job = run(vars, [
+    "compare", "-a", "oracle", "-a", "nop", "-d", "examples/swe",
+  ])
+  let ids = @fs.readdir(job + "/trials")
+  assert_eq(ids.length(), 2)
+  for id in ids {
+    guard read(job + "/trials/" + id + "/result.json")
+      is {
+        "agent": String(agent),
+        "error": "",
+        "outcome": { "score": { "passed": ok, .. }, .. },
+        ..
+      } else {
+      fail("invalid trial")
+    }
+    assert_eq(agent == "oracle", @json.from_json(ok))
+  }
+  let job = run(vars, [
+    "rollout", "-a", "examples/agent", "-d", "examples/tasks", "--samples", "2",
+  ])
+  let lines = @fs.read_lines(job + "/rollouts.jsonl")
+  assert_eq(lines.length(), 4)
+  for line in lines {
+    let record = @json.parse(line)
+    assert_true(
+      record
+      is {
+        "result": { "outcome": { "score": { "passed": true, .. }, .. }, .. },
+        "events": [
+          { "event": { "type": "start", .. }, .. },
+          { "event": { "type": "agent", .. }, .. },
+          { "event": { "type": "end", .. }, .. },
+        ],
+        ..
+      },
+    )
+  }
+  guard @json.parse(cli(vars, ["jobs", "--json"]))
+    is [{ "id": String(job_id), .. }, ..] else {
+    fail("missing job")
+  }
+  assert_true(job.has_suffix("/" + job_id))
+  assert_true(
+    @json.parse(cli(vars, ["show", job_id, "--json"]))
+    is { "trials": [_, _, _, _], .. },
+  )
+  guard @json.parse(lines[0])
+    is { "result": { "id": String(id), .. }, "events": events, .. } else {
+    fail("missing event data")
+  }
+  assert_eq(
+    @json.parse(cli(vars, ["trace", id, "--json"])).stringify(),
+    events.stringify(),
+  )
+}
+
+///|
+async fn local_agent(vars : Map[String, String], tmp : String) -> Unit {
+  let exe = tmp + "/solve"
+  let script =
+    #|#!/bin/sh
+    #|set -eu
+    #|test -s "$MOONHARBOR_INSTRUCTION"
+    #|echo once >> calls
+    #|echo 'Hello, MoonBit!' > greeting.txt
+    #|echo '{partial log' >&2
+  @fs.write_text(exe, script + "\n", permission=0o755)
+  let job = run(vars, [
+    "run",
+    "-a",
+    "exec:" + exe,
+    "-d",
+    "examples/tasks/greeting",
+  ])
+  let dir = job + "/trials/"
+  let trial = dir + @fs.readdir(dir)[0]
+  assert_eq(@fs.read_text(trial + "/workspace/calls"), "once\n")
+  assert_eq(
+    @fs.read_text(trial + "/agent.stderr").trim().to_owned(),
+    "{partial log",
+  )
+  assert_true(read(job + "/summary.json") is { "passed": 1, .. })
+}
+
+///|
+async fn model_and_hub(vars : Map[String, String]) -> Unit {
+  let server = @http.Server(@socket.Addr::parse("127.0.0.1:0"))
+  defer server.close()
+  vars["OPENAI_BASE_URL"] = "http://127.0.0.1:\{server.local_addr().port}/v1"
+  vars["OPENAI_API_KEY"] = "local-test"
+  @async.with_task_group(group => {
+    // A completion client may close its keep-alive connection between requests.
+    group.spawn(no_wait=true, () => server.run_forever(stub, allow_failure=true))
+    |> ignore
+    let options = [
+      "--model", "stub", "--dataset", "examples/tasks/greeting", "--steps", "6",
+    ]
+    for agent in ["react", "examples/moonagent"] {
+      let job = run(vars, ["run", "-a", agent] + options)
+      assert_true(read(job + "/summary.json") is { "passed": 1, .. })
+    }
+    let job = run(vars, ["publish", "examples/moonagent"] + options)
+    assert_true(read(job + "/summary.json") is { "passed": 1, .. })
+    let hub = vars["MOONHARBOR_HUB"] + "/"
+    guard read(hub + @fs.readdir(hub)[0] + "/release.json")
+      is { "tag": String(tag), "image": String(image), .. } else {
+      fail("invalid release")
+    }
+    let name = "hub:" + tag
+    cli(vars, ["pull", name]) |> ignore
+    let job = run(
+      vars,
+      ["compare", "-a", "agents/mini-swe", "-a", name] + options,
+    )
+    let images = []
+    let steps : Array[Int32] = []
+    for id in @fs.readdir(job + "/trials") {
+      guard read(job + "/trials/" + id + "/result.json")
+        is {
+          "image": String(img),
+          "outcome": {
+            "reason": "finish",
+            "steps": count,
+            "score": { "passed": true, .. },
+            ..
+          },
+          ..
+        } else {
+        fail("comparison failed")
+      }
+      images.push(img)
+      steps.push(@json.from_json(count))
+    }
+    assert_true(images.contains("") && images.contains(image))
+    assert_true(steps.contains(0) && steps.contains(2))
+  })
+}
+
+///|
+async fn timeout_cleanup(vars : Map[String, String], task : String) -> Unit {
+  @fs.mkdir(task)
+  @fs.write_text(task + "/task.toml", "version = 1\nimage = \"ubuntu:24.04\"\n")
+  @fs.write_text(task + "/instruction.md", "Test timeout")
+  @fs.write_text(task + "/solution.sh", "sleep 20")
+  @fs.write_text(task + "/verify.sh", "exit 0")
+  let job = run(
+    vars,
+    ["compare", "-a", "oracle", "-a", "nop", "-d", task, "--timeout", "3"],
+    expect_failure=true,
+  )
+  assert_true(read(job + "/summary.json") is { "passed": 1, "errors": 1, .. })
+  for id in @fs.readdir(job + "/trials") {
+    let left = @process.run(
+      "docker",
+      ["ps", "-aq", "--filter", "label=moonharbor.trial=" + id],
+      stdout=Collect,
+    )
+    assert_eq(left.stdout_text(), "")
+  }
+}
+
+///|
+async fn main {
+  let tmp = @fs.tmpdir(prefix="moonharbor-smoke-")
+  defer @fs.remove(tmp, recursive=true)
+  let vars = {
+    "MOONHARBOR_JOBS": tmp + "/jobs",
+    "MOONHARBOR_HUB": tmp + "/hub",
+  }
+  @process.run("docker", [
+    "build", "--target", "toolchain", "-f", "environment/docker/native.Dockerfile",
+    "-t", "moonharbor-toolchain:local", "environment/docker",
+  ])
+  |> ignore
+  compare_and_export(vars)
+  local_agent(vars, tmp)
+  model_and_hub(vars)
+  timeout_cleanup(vars, tmp + "/timeout")
+}

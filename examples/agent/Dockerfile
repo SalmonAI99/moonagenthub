@@ -1,4 +1,5 @@
-FROM python:3.13-slim
+FROM moonharbor-toolchain:local
 LABEL io.moonharbor.protocol="autonomous-v1"
-COPY agent.py /agent.py
-ENTRYPOINT ["python", "/agent.py"]
+ENV HOME=/tmp
+COPY agent.mbtx /agent.mbtx
+ENTRYPOINT ["moon", "run", "--target-dir", "/tmp/agent-build", "/agent.mbtx"]

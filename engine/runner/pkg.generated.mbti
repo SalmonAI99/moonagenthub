@@ -1,0 +1,48 @@
+// Generated using `moon info`, DON'T EDIT IT
+package "moonharbor/platform/engine/runner"
+
+import {
+  "moonbitlang/core/json",
+  "moonharbor/platform/core/score",
+  "moonharbor/platform/core/task",
+  "moonharbor/platform/core/trial",
+}
+
+// Values
+pub async fn run_trial(async () -> Int32, async () -> @score.Score) -> @trial.Outcome
+
+pub async fn trial(String, Config, @task.Task, Agent, Int32) -> @trial.Trial
+
+// Errors
+
+// Types and methods
+#derive(@json.ToJson)
+pub(all) struct Agent {
+  name : String
+  image : String
+  transport : Transport
+}
+
+#derive(@json.ToJson)
+pub(all) struct Config {
+  dataset : String
+  agents : Array[String]
+  model : String
+  concurrency : Int32
+  samples : Int32
+  timeout : Int32
+  steps : Int32
+  network : Bool
+  forward : Array[String]
+}
+
+#derive(@json.ToJson)
+pub(all) enum Transport {
+  Builtin
+  Local(String)
+  Docker
+}
+
+// Type aliases
+
+// Traits

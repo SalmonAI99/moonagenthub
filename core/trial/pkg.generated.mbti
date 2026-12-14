@@ -1,0 +1,42 @@
+// Generated using `moon info`, DON'T EDIT IT
+package "moonharbor/platform/core/trial"
+
+import {
+  "moonbitlang/core/json",
+  "moonharbor/platform/core/score",
+}
+
+// Values
+
+// Errors
+
+// Types and methods
+#derive(@json.FromJson, @json.ToJson)
+pub(all) struct Outcome {
+  reason : String
+  steps : Int32
+  score : @score.Score
+}
+
+pub(all) enum Status {
+  Passed
+  Failed
+  Error(String)
+}
+
+#derive(@json.FromJson, @json.ToJson)
+pub(all) struct Trial {
+  version : Int32
+  id : String
+  agent : String
+  task : String
+  image : String
+  elapsed_ms : UInt64
+  outcome : Outcome
+  error : String
+}
+pub fn Trial::status(Self) -> Status
+
+// Type aliases
+
+// Traits

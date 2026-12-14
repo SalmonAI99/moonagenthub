@@ -1,0 +1,32 @@
+----
+import {
+  "moonbitlang/core/async/fs",
+  "moonbitlang/core/env",
+  "moonbitlang/core/json",
+}
+----
+
+///|
+/// Autonomous example: no SDK, control protocol or model required.
+async fn main {
+  guard @env.get_env_var("MOONHARBOR_INSTRUCTION") is Some(path) else {
+    fail("missing instruction path")
+  }
+  if @fs.read_text(path).contains("numbers.txt") {
+    let values : Map[Int32, Bool] = Map([])
+    for line in @fs.read_lines("numbers.txt") {
+      let number : Int32 = @json.from_json(@json.parse(line.trim()))
+      values[number] = true
+    }
+    let numbers = values.keys().collect()
+    numbers.sort()
+    let output = StringBuilder()
+    for number in numbers {
+      output.write_string("\{number}\n")
+    }
+    @fs.write_text("sorted.txt", output.to_string())
+  } else {
+    @fs.write_text("greeting.txt", "Hello, MoonBit!\n")
+  }
+  println("Workspace updated")
+}

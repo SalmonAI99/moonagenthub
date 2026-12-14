@@ -1,0 +1,13 @@
+// Generated using `moon info`, DON'T EDIT IT
+package "moonharbor/platform/environment/local"
+
+// Values
+pub async fn invoke(String, String, Map[String, String]) -> Int32
+
+// Errors
+
+// Types and methods
+
+// Type aliases
+
+// Traits

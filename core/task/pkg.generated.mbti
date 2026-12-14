@@ -1,0 +1,22 @@
+// Generated using `moon info`, DON'T EDIT IT
+package "moonharbor/platform/core/task"
+
+import {
+  "moonbitlang/core/json",
+}
+
+// Values
+
+// Errors
+
+// Types and methods
+#derive(@json.ToJson)
+pub(all) struct Task {
+  path : String
+  instruction : String
+  image : String
+}
+
+// Type aliases
+
+// Traits

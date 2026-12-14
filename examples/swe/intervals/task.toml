@@ -1,2 +1,2 @@
 version = 1
-image = "python:3.13-slim"
+image = "moonharbor-toolchain:local"

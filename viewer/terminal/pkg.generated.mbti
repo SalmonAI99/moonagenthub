@@ -1,0 +1,21 @@
+// Generated using `moon info`, DON'T EDIT IT
+package "moonharbor/platform/viewer/terminal"
+
+// Values
+pub async fn job_path(String) -> String
+
+pub async fn jobs(Bool) -> Unit
+
+pub fn jobs_root() -> String
+
+pub async fn show_job(String, Bool) -> Unit
+
+pub async fn trace(String?, String?, Bool) -> Unit
+
+// Errors
+
+// Types and methods
+
+// Type aliases
+
+// Traits

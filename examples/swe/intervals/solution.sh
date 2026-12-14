@@ -1,6 +1,1 @@
-python - <<'PY'
-from pathlib import Path
-p = Path('intervals.py')
-s = p.read_text().replace('intervals.sort()', 'intervals = sorted(intervals)').replace('start < ', 'start <= ').replace('][0], end)', '][0], max(result[-1][1], end))')
-p.write_text(s)
-PY
+sed -i 's/^  intervals.sort()/  let intervals = intervals.copy()\n  intervals.sort()/; s/start < right/start <= right/; s/= (left, end)$/= (left, right.max(end))/' intervals.mbtx

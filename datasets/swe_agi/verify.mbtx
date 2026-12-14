@@ -1,0 +1,117 @@
+----
+import {
+  "moonbitlang/core/async/fs",
+  "moonbitlang/core/async/process",
+  "moonbitlang/core/env",
+  "moonbitlang/core/json",
+  "moonbitlang/core/encoding/utf8",
+}
+----
+
+///|
+/// Walk existing packages only. Never replace trusted files or follow agent links.
+async fn submit(work : String, suite : String) -> Unit {
+  let in_package = @fs.can_read(suite + "/moon.pkg")
+  for name in @fs.readdir(work) {
+    if name.has_prefix(".") || name == "_build" || name == "target" {
+      continue
+    }
+    let source = work + "/" + name
+    let target = suite + "/" + name
+    match @fs.kind(source, follow_symlink=false) {
+      Directory =>
+        if @fs.exists(target) && @fs.kind(target) is Directory {
+          submit(source, target)
+        }
+      Regular if in_package &&
+        name.has_suffix(".mbt") &&
+        !name.has_suffix("_test.mbt") &&
+        !name.has_suffix("_wbtest.mbt") &&
+        !@fs.exists(target) => @fs.write_binary(target, @fs.read_binary(source))
+      _ => ()
+    }
+  }
+}
+
+///|
+/// Some upstream runners exit successfully even when individual cases failed.
+async fn custom_grade() -> Int32 {
+  let result = @process.run("python3", ["try.py", "--json"], stdout=Collect)
+  let mut summary = Json::null()
+  for line in result.stdout_text().split("\n") {
+    let event = @json.parse(line) catch { _ => continue }
+    if event is { "summary": true, .. } {
+      summary = event
+    }
+  }
+  guard summary is { "passed": passed, "total": total, .. } else {
+    fail("missing SWE-AGI summary")
+  }
+  let n : Int32 = @json.from_json(total)
+  let ok : Int32 = @json.from_json(passed)
+  guard n > 0 && ok >= 0 && ok <= n else { fail("invalid SWE-AGI test counts") }
+  println(summary.stringify())
+  if ok == n {
+    0
+  } else {
+    1
+  }
+}
+
+///|
+async fn grade() -> Int32 {
+  submit("/work", ".")
+  let custom = @fs.can_read("try.py")
+  let args = if custom { ["test", "--build-only"] } else { ["test"] }
+  let log = @fs.tmpdir(prefix="mh-grading-")
+  defer @fs.remove(log, recursive=true)
+  let path = log + "/tests.log"
+  let code = @process.run(
+      "moon",
+      args,
+      stdout=ToFile(path),
+      stderr=DuplicateStdout,
+      accepted_exit_code=_ => true,
+    ).exit_code
+  if custom && code == 0 {
+    return custom_grade()
+  }
+  // Bound diagnostics, and keep private test inputs out of normal rollouts.
+  let detail = @utf8.decode_lossy(
+    @process.run("tail", ["-c", "4096", path], stdout=Collect).stdout_binary(),
+  ).trim()
+  let line = detail.split("\n").collect().last().unwrap_or("")
+  if !custom &&
+    line.strip_prefix("Total tests: ") is Some(counts) &&
+    counts.strip_suffix(".") is Some(values) &&
+    values.split(", ").collect() is [n, p, f] &&
+    p.strip_prefix("passed: ") is Some(passed) &&
+    f.strip_prefix("failed: ") is Some(failed) {
+    let total : Int32 = @json.from_json(@json.parse(n))
+    let ok : Int32 = @json.from_json(@json.parse(passed))
+    let bad : Int32 = @json.from_json(@json.parse(failed))
+    println(line)
+    guard total > 0 && ok + bad == total else { return 2 }
+    if bad > 0 {
+      return 1
+    }
+    return if code == 0 { 0 } else { 2 }
+  }
+  println(detail)
+  if code == 1 {
+    1
+  } else {
+    2
+  }
+}
+
+///|
+async fn main {
+  let code = grade() catch {
+    error => {
+      println("SWE-AGI verifier error: \{error}")
+      2
+    }
+  }
+  @env.exit(code)
+}

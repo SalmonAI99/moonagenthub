@@ -1,0 +1,217 @@
+----
+import {
+  "moonbitlang/core/async/fs",
+  "moonbitlang/core/async/process",
+  "moonbitlang/core/env",
+  "moonbitlang/core/json",
+  "moonbitlang/core/path",
+}
+----
+
+///|
+/// Stage only regular files. Remove hidden cases from the public copy only
+/// after the complete grading archive has been created.
+async fn stage(
+  src : String,
+  dst : String,
+  hidden : Array[String],
+  dimacs : String,
+) -> Bool {
+  @fs.mkdir(dst)
+  let mut cnf = false
+  for name in @fs.readdir(src, include_hidden=true) {
+    match name {
+      ".git"
+      | "_build"
+      | "target"
+      | "__pycache__"
+      | "TASK.pub.md"
+      | ".DS_Store"
+      | ".mooncakes"
+      | "moon.mod.json" => continue
+      _ => ()
+    }
+    let from = src + "/" + name
+    let to = dst + "/" + name
+    match @fs.kind(from, follow_symlink=false) {
+      Directory => if stage(from, to, hidden, dimacs) { cnf = true }
+      Regular => {
+        @fs.write_binary(to, @fs.read_binary(from))
+        if name.has_suffix(".cnf") && from.has_prefix(dimacs) {
+          cnf = true
+        }
+      }
+      _ => fail("Expected regular file or directory: " + from)
+    }
+    if name.has_suffix("_priv_test") || name.has_suffix("_priv_test.mbt") {
+      hidden.push(to)
+    }
+  }
+  cnf
+}
+
+///|
+/// Migrate only the manifest, and cache dependencies for offline grading.
+async fn prepare_module(src : String, work : String) -> Unit {
+  let tmp = @fs.tmpdir(prefix="mh-module-")
+  defer @fs.remove(tmp, recursive=true)
+  let manifest = @json.parse(@fs.read_text(src + "/moon.mod.json"))
+  let mut resolve = false
+  if manifest is { "deps": Object(deps), .. } {
+    if deps.get("moonbitlang/x") is Some(String("0.4.38")) {
+      deps["moonbitlang/x"] = "0.5.7"
+    }
+    if deps.get("moonbitlang/async") is Some(String("0.16.0" | "0.16.1")) {
+      deps["moonbitlang/async"] = "0.22.11"
+    }
+    resolve = !deps.is_empty()
+  }
+  @fs.write_text(tmp + "/moon.mod.json", manifest.stringify())
+  @process.run("moon", ["fmt"], cwd=tmp) |> ignore
+  if resolve {
+    @fs.write_text(tmp + "/moon.pkg", "")
+    @process.run("moon", ["check"], cwd=tmp) |> ignore
+    @process.run("cp", ["-R", tmp + "/.mooncakes", work]) |> ignore
+  }
+  @fs.write_text(work + "/moon.mod", @fs.read_text(tmp + "/moon.mod"))
+}
+
+///|
+async fn convert(
+  root : String,
+  dest : String,
+  name : String,
+  image : String,
+  verifier : String,
+) -> Unit {
+  let src = root + "/" + name
+  guard @fs.readdir(src).iter().any(n => n.has_suffix("_priv_test.mbt")) else {
+    fail(src + ": missing private tests; use the full suite")
+  }
+  @fs.mkdir(dest)
+  let work = dest + "/workspace"
+  let hidden = []
+  let cnf = stage(src, work, hidden, src + "/dimacs/")
+  guard name != "cdcl" || cnf else {
+    fail("cdcl needs SATLIB fixtures from upstream docker/setup.py")
+  }
+  prepare_module(src, work)
+  @fs.write_text(dest + "/task.toml", "version = 1\nimage = \"\{image}\"\n")
+  let note =
+    #|## MoonHarbor execution (overrides upstream submission instructions)
+    $|You are already in the \{name} module. Use `moon test` for public tests.
+    #|Implement in new MoonBit source files. The original specs, tests, manifests and
+    #|fixtures are fixed. Do not invoke swe-agi-submit: exit when ready and MoonHarbor
+    #|will evaluate your final files once against the full suite.
+  @fs.write_text(
+    dest + "/instruction.md",
+    @fs.read_text(src + "/TASK.md") + "\n\n" + note + "\n",
+  )
+  let script = dest + "/verify.sh"
+  let header =
+    #|set -eu
+    #|export HOME=/tmp
+    #|suite=$(mktemp -d) || exit 2
+    #|cd "$suite" || exit 2
+    #|base64 -d > suite.tar.gz <<'ARCHIVE' || exit 2
+  @fs.write_text(script, header + "\n")
+  // Stream the archive to disk, not through a large in-memory string.
+  let archive = dest + "/suite.tar.gz"
+  @process.run("tar", ["--no-xattrs", "-czf", archive, "-C", work, "."], extra_env={
+    "COPYFILE_DISABLE": "1",
+  })
+  |> ignore
+  @process.run("base64", [], stdin=FromFile(archive), stdout=AppendFile(script))
+  |> ignore
+  @fs.remove(archive)
+  let footer =
+    #|ARCHIVE
+    #|tar -xzf suite.tar.gz || exit 2
+    #|rm suite.tar.gz
+    #|exec moon run - <<'VERIFY'
+  @fs.write_text(
+    script,
+    "\n" + footer + "\n" + verifier + "\nVERIFY\n",
+    append=true,
+  )
+  for file in hidden {
+    @fs.remove(file, recursive=true)
+  }
+}
+
+///|
+async fn main {
+  let args = @env.args()
+  let names = []
+  let mut out = ".moonharbor/swe-agi"
+  let mut image = "moonharbor-swe-agi:local"
+  let mut i = 1
+  while i < args.length() {
+    let arg = args[i]
+    i += 1
+    match arg {
+      "--out" | "--image" => {
+        guard i < args.length() else { fail("missing value for " + arg) }
+        if arg == "--out" {
+          out = args[i]
+        } else {
+          image = args[i]
+        }
+        i += 1
+      }
+      "--help" | "-h" => {
+        println(
+          "moon run datasets/swe_agi/import.mbtx -- SOURCE [SUITE ...] [--out DIR] [--image IMAGE]",
+        )
+        return
+      }
+      _ if arg.has_prefix("-") => fail("unknown option " + arg)
+      _ => names.push(arg)
+    }
+  }
+  guard !names.is_empty() else {
+    fail("expected SWE-AGI tasks/ or docker/server_data/ directory")
+  }
+  guard !image.is_empty() else { fail("missing image") }
+  for index, c in image {
+    match c {
+      'A'..<='Z' | 'a'..<='z' | '0'..<='9' => ()
+      '.' | '_' | ':' | '/' | '@' | '-' if index > 0 => ()
+      _ => fail("invalid image")
+    }
+  }
+  let root = @fs.realpath(names[0])
+  let suites = []
+  for name in @fs.readdir(root, sort=true) {
+    if @fs.kind(root + "/" + name, follow_symlink=false) is Directory &&
+      @fs.can_read(root + "/" + name + "/TASK.md") {
+      suites.push(name)
+    }
+  }
+  let selected = if names.length() == 1 { suites } else { names[1:].to_owned() }
+  guard !selected.is_empty() && selected.iter().all(n => suites.contains(n)) else {
+    fail("available suites: " + suites.join(", "))
+  }
+  let parent = @path.Path(out).dirname().to_string()
+  @fs.mkdir(parent, recursive=true, allow_existing=true)
+  let base = @fs.realpath(parent)
+  guard !@fs.exists(out) && base != root && !base.has_prefix(root + "/") else {
+    fail("choose a new output directory outside the source tree")
+  }
+  let verifier = @fs.read_text("datasets/swe_agi/verify.mbtx")
+  let tmp = @process.run(
+      "mktemp",
+      ["-d", base + "/.import.XXXXXXXX"],
+      stdout=Collect,
+    )
+    .stdout_text()
+    .trim()
+    .to_owned()
+  errdefer @fs.remove(tmp, recursive=true)
+  for name in selected {
+    println("Importing " + name)
+    convert(root, tmp + "/" + name, name, image, verifier)
+  }
+  @fs.rename(tmp, out, replace=false)
+  println("Dataset: " + out)
+}

@@ -1,0 +1,22 @@
+// Generated using `moon info`, DON'T EDIT IT
+package "moonharbor/platform/core/score"
+
+import {
+  "moonbitlang/core/json",
+}
+
+// Values
+
+// Errors
+
+// Types and methods
+#derive(@json.FromJson, @json.ToJson)
+pub(all) struct Score {
+  passed : Bool
+  reward : Double
+  detail : String
+}
+
+// Type aliases
+
+// Traits

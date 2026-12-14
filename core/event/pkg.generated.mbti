@@ -1,0 +1,23 @@
+// Generated using `moon info`, DON'T EDIT IT
+package "moonharbor/platform/core/event"
+
+import {
+  "moonbitlang/core/json",
+  "moonharbor/platform/core/trial",
+}
+
+// Values
+pub fn adapt(String) -> @json.Json
+
+// Errors
+
+// Types and methods
+pub(all) enum RunnerEvent {
+  Start(id~ : String, instruction~ : String)
+  End(result~ : @trial.Trial, model~ : String, task_image~ : String)
+}
+pub impl @json.ToJson for RunnerEvent
+
+// Type aliases
+
+// Traits

@@ -71,7 +71,7 @@ async fn build_linux(path : String, name : String) -> Unit {
   }
   @fs.write_file(context + "/moon.mod", manifest_text)
   stage_pkg(path, context + "/agent")
-  let args = ["build", "-f", "docker/native.Dockerfile", "-t", name]
+  let args = ["build", "-f", "environment/docker/native.Dockerfile", "-t", name]
   if @env.get_env_var("MOONBIT_VERSION") is Some(version) {
     args.append(["--build-arg", "MOONBIT_VERSION=" + version])
   }

@@ -1,0 +1,19 @@
+// Generated using `moon info`, DON'T EDIT IT
+package "moonharbor/platform/datasets/generic"
+
+import {
+  "moonharbor/platform/core/task",
+}
+
+// Values
+pub async fn discover(String) -> Array[@task.Task]
+
+pub async fn manifest(String, String) -> String
+
+// Errors
+
+// Types and methods
+
+// Type aliases
+
+// Traits

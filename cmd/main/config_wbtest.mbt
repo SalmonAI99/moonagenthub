@@ -42,3 +42,20 @@ test "hub keys are single directory names and require pinned versions" {
     assert_true(rejected)
   }
 }
+
+///|
+test "no implicit container network or environment" {
+  let cfg = parse(["--agent", "demo", "--dataset", "tasks"])
+  assert_false(cfg.network)
+  assert_true(cfg.forward.is_empty())
+}
+
+///|
+test "short run flags" {
+  let cfg = parse([
+    "-a", "oracle", "-d", "examples/swe", "-m", "stub", "-n", "1",
+  ])
+  assert_eq(cfg.model, "stub")
+  assert_eq(cfg.dataset, "examples/swe")
+  assert_eq(cfg.agents[0], "oracle")
+}

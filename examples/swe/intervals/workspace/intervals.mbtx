@@ -1,0 +1,36 @@
+///|
+fn merge_intervals(intervals : Array[(Int32, Int32)]) -> Array[(Int32, Int32)] {
+  intervals.sort()
+  let result = []
+  for interval in intervals {
+    let (start, end) = interval
+    if result.last() is Some((left, right)) && start < right {
+      result[result.length() - 1] = (left, end)
+    } else {
+      result.push(interval)
+    }
+  }
+  result
+}
+
+///|
+fn main {
+  ignore(merge_intervals([]))
+}
+
+///|
+test "nested" {
+  assert_eq(merge_intervals([(1, 9), (3, 4)]), [(1, 9)])
+}
+
+///|
+test "touching" {
+  assert_eq(merge_intervals([(2, 4), (4, 7)]), [(2, 7)])
+}
+
+///|
+test "no mutation" {
+  let values = [(4, 5), (1, 2)]
+  assert_eq(merge_intervals(values), [(1, 2), (4, 5)])
+  assert_eq(values, [(4, 5), (1, 2)])
+}

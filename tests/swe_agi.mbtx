@@ -1,0 +1,80 @@
+----
+import {
+  "moonbitlang/core/async/fs",
+  "moonbitlang/core/async/process",
+}
+----
+
+///|
+/// A private test distinguishes two implementations that pass the public test.
+async fn main {
+  let root = @fs.tmpdir(prefix="swe-agi-test-")
+  defer @fs.remove(root, recursive=true)
+  let suite = root + "/tasks/tiny"
+  @fs.mkdir(suite + "/fixtures_priv_test", recursive=true)
+  @fs.write_text(suite + "/fixtures_priv_test/case", "hidden")
+  @fs.write_text(suite + "/TASK.md", "Implement answer()")
+  let manifest : Json = {
+    "name": "tiny",
+    "version": "0.1.0",
+    "deps": { "moonbitlang/x": "0.4.38" },
+  }
+  @fs.write_text(suite + "/moon.mod.json", manifest.stringify())
+  @fs.write_text(suite + "/moon.pkg", "")
+  @fs.write_text(suite + "/tiny_spec.mbt", "declare pub fn answer() -> Int\n")
+  @fs.write_text(
+    suite + "/tiny_pub_test.mbt",
+    "test { assert_true(@tiny.answer() > 0) }\n",
+  )
+  @fs.write_text(
+    suite + "/tiny_priv_test.mbt",
+    "test { assert_eq(@tiny.answer(), 42) }\n",
+  )
+  let dataset = root + "/dataset"
+  @process.run("moon", [
+    "run",
+    "datasets/swe_agi/import.mbtx",
+    "--",
+    root + "/tasks",
+    "--out",
+    dataset,
+  ])
+  |> ignore
+  let task = dataset + "/tiny"
+  let work = task + "/workspace"
+  assert_false(@fs.exists(work + "/fixtures_priv_test"))
+  assert_false(@fs.exists(work + "/tiny_priv_test.mbt"))
+  assert_true(@fs.exists(work + "/tiny_pub_test.mbt"))
+  assert_true(@fs.exists(suite + "/moon.mod.json"))
+  @fs.write_text(work + "/tiny_priv_test.mbt", "test { assert_true(true) }\n")
+  let uid = @process.run("id", ["-u"], stdout=Collect)
+    .stdout_text()
+    .trim()
+    .to_owned()
+  for pair in [(1, 1), (42, 0)] {
+    let (answer, expected) = pair
+    @fs.write_text(
+      work + "/answer.mbt",
+      "pub fn answer() -> Int { \{answer} }\n",
+    )
+    let result = @process.run(
+      "docker",
+      [
+        "run",
+        "--rm",
+        "--network=none",
+        "-i",
+        "--user",
+        uid,
+        "-v",
+        work + ":/work",
+        "moonharbor-swe-agi:local",
+        "/bin/sh",
+        "-eu",
+      ],
+      stdin=FromFile(task + "/verify.sh"),
+      accepted_exit_code=_ => true,
+    )
+    assert_eq(result.exit_code, expected)
+  }
+}

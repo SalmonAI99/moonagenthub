@@ -1,0 +1,13 @@
+// Generated using `moon info`, DON'T EDIT IT
+package "moonharbor/platform/engine/scheduler"
+
+// Values
+pub async fn schedule(Int32, Int32, async (Int32) -> Unit) -> Unit
+
+// Errors
+
+// Types and methods
+
+// Type aliases
+
+// Traits

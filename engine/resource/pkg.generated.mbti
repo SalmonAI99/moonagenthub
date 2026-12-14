@@ -1,0 +1,13 @@
+// Generated using `moon info`, DON'T EDIT IT
+package "moonharbor/platform/engine/resource"
+
+// Values
+pub async fn limits(String, String, network? : Bool) -> Array[String]
+
+// Errors
+
+// Types and methods
+
+// Type aliases
+
+// Traits

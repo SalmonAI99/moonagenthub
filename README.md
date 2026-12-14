@@ -2,17 +2,21 @@
 
 MoonHarbor benchmarks autonomous programs. It prepares a fresh workspace, **invokes the agent once**, waits for it to exit, and grades the files it leaves behind. The agent owns inference, tools, memory and stopping. No SDK, JSON replies or per-step callbacks are required.
 
+New to the codebase? See the [execution flow and source map](ARCHITECTURE.md) to follow a job from CLI arguments to verified results.
+
 ## Quick start
 
 Use a current native MoonBit toolchain, a local Docker daemon and a Unix host. Run from the repository root. These commands require no model:
 
 ```sh
+# Build once for the demo agent and the intervals exercise.
+docker build --target toolchain -f environment/docker/native.Dockerfile -t moonharbor-toolchain:local environment/docker
 ./moonharbor compare --agent oracle --agent nop --dataset examples/tasks -n 4
 ./moonharbor run --agent examples/agent --dataset examples/tasks
 ./moonharbor view
 ```
 
-Open the printed `index.html`. `oracle` runs the task author's `solution.sh`, while `nop` leaves the workspace untouched. The Python image in `examples/agent` solves both demo tasks without a protocol or SDK.
+Open the printed `index.html`. `oracle` runs the task author's `solution.sh`, while `nop` leaves the workspace untouched. The MoonBit script in `examples/agent/agent.mbtx` solves both demo tasks without a protocol or SDK.
 
 ## Terminal CLI
 
@@ -72,7 +76,7 @@ Exit 0 when finished. A zero exit is not a pass: only the task verifier grades t
 ./moonharbor run --agent docker:agents/my-coder --dataset examples/tasks/greeting
 ```
 
-A `moonbit-native` source directory runs as a trusted native host program. `build`, `docker:`, `publish` and `push` compile a native Linux executable via `docker/native.Dockerfile`. The shared builder supports a single root package with `moon.pkg`, production `.mbt` files and an optional `moon.mod` for registry dependencies. The first build downloads the toolchain and registry. Set `MOONBIT_VERSION` to override `latest`. Use a custom Dockerfile for other layouts or system dependencies.
+A `moonbit-native` source directory runs as a trusted native host program. `build`, `docker:`, `publish` and `push` compile a native Linux executable via `environment/docker/native.Dockerfile`. The shared builder supports a single root package with `moon.pkg`, production `.mbt` files and an optional `moon.mod` for registry dependencies. The first build downloads the toolchain and registry. Set `MOONBIT_VERSION` to override `latest`. Use a custom Dockerfile for other layouts or system dependencies.
 
 A Docker agent needs only an image with an autonomous entrypoint. For a source directory, supply a Dockerfile and an `agent.toml`:
 
@@ -106,13 +110,13 @@ These Docker options apply to **every Docker agent in the job**. Use only variab
 
 ## SWE-AGI benchmark
 
-Import [SWE-AGI](https://github.com/moonbitlang/SWE-AGI) suites as ordinary MoonHarbor tasks. Use Python 3.9+, a current MoonBit toolchain and Docker. From the MoonHarbor root:
+Import [SWE-AGI](https://github.com/moonbitlang/SWE-AGI) suites as ordinary MoonHarbor tasks. Use a current MoonBit toolchain, Docker, `tar` and `base64`. The importer and verifier are standalone MoonBit scripts; Python is only needed for upstream scripts such as the optional CDCL setup and suite-specific `try.py` runners. From the MoonHarbor root:
 
 ```sh
 git clone https://github.com/moonbitlang/SWE-AGI.git ../SWE-AGI
 git -C ../SWE-AGI checkout a3587b37dcc1ce2ffaae6d1b26c76aa19a61acc5
-docker build --target swe-agi -f docker/native.Dockerfile -t moonharbor-swe-agi:local docker
-python3 integrations/swe-agi/import.py ../SWE-AGI/tasks csv toml
+docker build --target swe-agi -f environment/docker/native.Dockerfile -t moonharbor-swe-agi:local environment/docker
+moon run datasets/swe_agi/import.mbtx -- ../SWE-AGI/tasks csv toml
 ./moonharbor rollout -a nop -d .moonharbor/swe-agi -n 2
 ```
 
@@ -127,7 +131,7 @@ Expect two wrong answers and zero harness errors. For a real run, configure the 
 
 The local agent runs commands in the task image. A separate Docker agent needs its own MoonBit toolchain. Use `--out` for a new dataset directory and `--image` to override the task image. Omit suite names to import all suites; for CDCL, first run `python3 ../SWE-AGI/docker/setup.py` and import from `../SWE-AGI/docker/server_data` instead of `tasks` to include SATLIB fixtures. Import may download dependencies. The adapter migrates legacy manifests and uses `moonbitlang/x` 0.5.7 and `moonbitlang/async` 0.22.11 where older versions require legacy manifests.
 
-**Scoring differs from the upstream submission server.** Agents see the scaffold, specs and public tests. MoonHarbor grades once after exit, copying only new non-test `.mbt` files in existing packages into a fresh original suite. All tests must pass (`try.py --json` when supplied, otherwise `moon test`). There is no interactive private feedback. Private files are embedded in `verify.sh`, not in the agent workspace. Only import trusted suites; host agents can read host files. Do not distribute generated verifiers or assume native code is sandboxed from its own tests. Large suites may exceed the default container limits. Run `python3 tests/swe_agi.py` to check public/private separation and scoring with a tiny fixture.
+**Scoring differs from the upstream submission server.** Agents see the scaffold, specs and public tests. MoonHarbor grades once after exit, copying only new non-test `.mbt` files in existing packages into a fresh original suite. All tests must pass (`try.py --json` when supplied, otherwise `moon test`). There is no interactive private feedback. Private files are embedded in `verify.sh`, not in the agent workspace. Only import trusted suites; host agents can read host files. Do not distribute generated verifiers or assume native code is sandboxed from its own tests. Large suites may exceed the default container limits. Run `moon run tests/swe_agi.mbtx` to check public/private separation and scoring with a tiny fixture.
 
 ## Tasks, monitoring and rollouts
 
@@ -159,7 +163,7 @@ moon check --deny-warn --fmt
 moon test --target native
 moon info
 moon fmt
-python3 tests/smoke.py  # Docker + loopback model stub; no paid inference
+moon run tests/smoke.mbtx  # Docker + loopback model stub; no paid inference
 ```
 
 See [ARCHITECTURE.md](ARCHITECTURE.md) for extension points and limits.

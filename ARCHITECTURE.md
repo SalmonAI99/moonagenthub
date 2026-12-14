@@ -1,29 +1,56 @@
-# MoonHarbor: one invocation per trial
+# MoonHarbor source map
+
+A **job** combines tasks, agents and samples. A **trial** runs one agent on one task once. Two agents × three tasks × four samples produce 24 trials. `-n` limits how many run at the same time.
+
+## Follow a benchmark
 
 ```text
-CLI / trusted Hub
-  └─ scheduler (engine/trial.mbt)
-       └─ fresh trial directory + offline task container
-            ├─ invoke once: local executable OR Docker entrypoint
-            │    └─ agent owns model, tools, policy and stopping
-            ├─ verify the workspace independently
-            └─ import optional logs → report / rollout
+./moonharbor run -a oracle -d examples/tasks/greeting
+  cmd/main/main.mbt             Parse and dispatch the command
+  cmd/main/job.mbt              Resolve agents, discover tasks, create job.json
+    datasets/generic/           Read task.toml, instruction.md and image IDs
+    engine/scheduler/           Assign trials to a bounded worker pool
+      engine/runner/trial.mbt   Prepare workspace, timeout and task container
+        engine/runner/invoke.mbt    Launch the agent once
+        engine/submission/          Run verify.sh after a normal exit
+        engine/runner/logs.mbt      Import completed stdout and stderr
+      engine/runner/trial.mbt   Commit result.json and report status
+  cmd/main/report.mbt           Render HTML and optionally export rollouts
 ```
 
-## Ownership
+## Where code belongs
 
-The `moonharbor/platform` module is an evaluation harness. Its CLI does not depend on an LLM client or an agent SDK. `engine.schedule` maps bounded workers to samples × tasks × agents. Each trial has its own timeout, task container, workspace and logs. `engine.trial` calls the supplied program once and runs the verifier only on normal exit. A program cannot award itself a score by printing a message.
+| Directory | Responsibility |
+|---|---|
+| `cmd/main/` | CLI flags, job orchestration, builds and the trusted directory Hub |
+| `core/task/` | Resolved task definition |
+| `core/trial/` | Trial outcome, saved result and terminal status |
+| `core/score/` | Verifier pass flag, reward and detail |
+| `core/event/` | Typed start/end events and wrapping untrusted agent records |
+| `core/trajectory/` | Reading the versioned JSONL event stream |
+| `engine/scheduler/` | Concurrency and work allocation |
+| `engine/runner/` | Agent and run configuration, invocation, timeout, cleanup and log capture |
+| `engine/submission/` | Final grading only, not an interactive submission server |
+| `engine/resource/` | Container CPU, memory, process, network and workspace options |
+| `environment/docker/` | Docker command execution, image resolution, cleanup and build stages |
+| `environment/local/` | Trusted host process execution |
+| `datasets/generic/` | Dataset discovery and v1 manifest validation |
+| `datasets/swe_agi/` | Standalone MoonBit importer and verifier for SWE-AGI |
+| `exporters/jsonl/` | One result and its events per rollout line |
+| `viewer/terminal/` | `jobs`, `show` and `trace` on stored runs |
+| `viewer/web/` | Static HTML reports |
+| `agents/`, `examples/`, `sdk/` | Standalone agents, runnable examples and optional SDK code |
 
-`cmd/main/config.mbt` resolves agents before scheduling. `cmd/main/native.mbt` handles local builds and staged Linux builds. `cmd/main/invoke.mbt` defines the input contract: working directory, instruction path and optional configuration via environment. Both native processes and Docker entrypoints run with stdin disconnected. Neither is expected to speak a protocol. An `exec:` wrapper can adapt any existing CLI. Hub references can resolve only to Docker images, never host executables.
+Keep `core/` independent of Docker, filesystem access, inference and presentation. The runner and viewers consume the same trial types. The JSONL exporter and terminal viewer share the same trajectory reader. `exporters/atif/` and `exporters/sft/` document planned formats, not available commands.
 
-`moonharbor/mini-swe` in `agents/mini-swe` is a separate module with its own dependencies and `main`. It knows how to use a task container when launched on the host. An arbitrary containerized agent runs tools in its own image, not in the verifier image. The only shared state required for grading is the workspace. This is a filesystem-task contract, not a way to grade changes to system services or an agent's private filesystem.
+## Execution boundaries
 
-## Observation without control
+The runner invokes a program once with stdin disconnected. The agent owns inference, tools, memory and stopping. A zero exit allows grading, not automatic success. Only the verifier supplies the score. The runner distinguishes wrong answers from harness failures. It does not expose intermediate private test feedback.
 
-The runner redirects stdout and stderr to trial files while the process is running. Consumers may follow these files without feeding anything back to the agent. `cmd/main/run.mbt` imports completed logs after exit or timeout. `adapt` handles an individual line: plain text and malformed JSON are kept as text, valid JSON as data. `import_logs` recognizes optional mini-SWE events and reports model-step counts. Agent data stays nested under a runner-owned `agent` event. No reported status overrides the verifier. Raw streams preserve order within each file, not a global interleaving. The `time_ms` on mini-SWE records comes from the agent itself.
+Host agents inherit host permissions. Local Mini-SWE runs shell commands in the task container. Docker agents run commands in a separate agent image, sharing the workspace with the task container. The verifier runs in the task container, not a fresh third container. Hub references resolve only to Docker images. The local harness is not a sandbox for untrusted submissions.
 
-To add an agent-specific format, implement a log adapter rather than changing the trial lifecycle. Keep optional metrics absent or clearly marked when unavailable. For RL, rollout generation repeats the same invocations and exports records; training requires suitable agent-provided observations, actions and rewards. A black box may supply nothing beyond its final files.
+## Logs and tests
 
-## Deployment limits
+Each trial keeps its workspace, instruction, raw streams, `trajectory.jsonl` and `result.json` under the job's `trials/` directory. Follow `agent.stdout` or `agent.stderr` during execution. The runner imports them after exit or timeout, preserving order within each stream, not global interleaving. Agent timestamps and step counts are agent-reported. Unknown and malformed output stays nested under an `agent` event.
 
-The trusted directory Hub stores release metadata and an executable image archive, not host paths to execute. Official evaluation would require disposable workers, controlled model access and budgets, immutable dataset/profile revisions, separated verification and independent score provenance. Local agents inherit host access. Docker limits and disabled networking by default do not make this a public submission sandbox. Workspaces and raw logs are retained locally and output sizes are not limited. A force-killed process may leave containers labeled `moonharbor.trial`.
+Run `moon test` for package tests, `moon run tests/smoke.mbtx` for the Docker workflow with a local model stub, and `moon run tests/swe_agi.mbtx` after building the SWE-AGI image as described in [README.md](README.md#swe-agi-benchmark).
