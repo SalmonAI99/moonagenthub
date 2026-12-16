@@ -21,7 +21,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends git && moon upd
 COPY agent/ ./
 RUN moon build --target native --release . && cp _build/native/release/build/*.exe /agent
 
-FROM ubuntu:24.04
+# Ship the toolchain, not the builder's dependency cache or agent sources.
+FROM toolchain
+ENV HOME=/tmp
 LABEL io.moonharbor.protocol="autonomous-v1"
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
     ca-certificates python3 python-is-python3 && rm -rf /var/lib/apt/lists/*

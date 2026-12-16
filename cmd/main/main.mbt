@@ -29,7 +29,21 @@ async fn cli(args : ArrayView[String]) -> Unit {
     "jobs" => @terminal.jobs(json)
     "show" => @terminal.show_job(job.unwrap_or("latest"), json)
     "trace" => @terminal.trace(ctx.get_string("trial"), job, json)
-    "view" => view(@terminal.job_path(job.unwrap_or("latest")), false)
+    "view" =>
+      if ctx.get_bool("static") {
+        view(@terminal.job_path(job.unwrap_or("latest")), false)
+      } else {
+        serve_hub(job, ctx.get_int("port").unwrap_or(8080))
+      }
+    "atif" => export_atif(@terminal.job_path(job.unwrap_or("latest")))
+    "upload" =>
+      upload(
+        @terminal.job_path(job.unwrap_or("latest")),
+        benchmark?=ctx.get_string("benchmark"),
+        agent?=ctx.get_string("agent"),
+        registry?=ctx.get_string("registry"),
+        dry_run=ctx.get_bool("dry-run"),
+      )
     "run" | "compare" | "rollout" => {
       let cfg = config(ctx)
       if cmd == "compare" && cfg.agents.length() < 2 {

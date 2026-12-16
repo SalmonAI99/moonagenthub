@@ -77,12 +77,56 @@ async fn prepare_module(src : String, work : String) -> Unit {
 }
 
 ///|
+/// Client/server mode: files for the evaluation server and the agent's client.
+struct Service {
+  server : String
+  submit : String
+}
+
+///|
+/// The evaluation server is a task service on an internal network. It sees the
+/// agent's workspace read-only and grades it with the task's own verifier.
+fn compose_file(name : String, image : String) -> String {
+  let text =
+    $|# SWE-AGI evaluation server (client/server split, as upstream docker/).
+    $|# MoonHarbor starts it before the agent and removes it after grading.
+    $|services:
+    $|  server:
+    $|    image: \{image}
+    $|    user: "${MOONHARBOR_UID}"
+    $|    working_dir: /tmp
+    $|    command: ["moon", "run", "--target-dir", "/tmp/server-build", "/opt/server/server.mbtx"]
+    $|    environment:
+    $|      SWE_AGI_SPEC: \{name}
+    $|      HOME: /tmp
+    $|    volumes:
+    $|      - { type: bind, source: "${MOONHARBOR_WORKSPACE}", target: /work, read_only: true }
+    $|      - { type: bind, source: ./verify.sh, target: /opt/task/verify.sh, read_only: true }
+    $|      - { type: bind, source: ./verifier, target: /opt/task/verifier, read_only: true }
+    $|      - { type: bind, source: ./server, target: /opt/server, read_only: true }
+    $|    cap_drop: [ALL]
+    $|    security_opt: ["no-new-privileges:true"]
+    $|    mem_limit: 2g
+    $|    cpus: 2
+    $|    pids_limit: 512
+    $|    healthcheck:
+    $|      test: ["CMD", "test", "-f", "/tmp/ready"]
+    $|      interval: 1s
+    $|      timeout: 5s
+    $|      retries: 600
+    $|
+  text
+}
+
+///|
 async fn convert(
   root : String,
   dest : String,
   name : String,
   image : String,
   verifier : String,
+  launcher : String,
+  service : Service?,
 ) -> Unit {
   let src = root + "/" + name
   guard @fs.readdir(src).iter().any(n => n.has_suffix("_priv_test.mbt")) else {
@@ -96,44 +140,62 @@ async fn convert(
     fail("cdcl needs SATLIB fixtures from upstream docker/setup.py")
   }
   prepare_module(src, work)
-  @fs.write_text(dest + "/task.toml", "version = 1\nimage = \"\{image}\"\n")
-  let note =
-    #|## MoonHarbor execution (overrides upstream submission instructions)
-    $|You are already in the \{name} module. Use `moon test` for public tests.
-    #|Implement in new MoonBit source files. The original specs, tests, manifests and
-    #|fixtures are fixed. Do not invoke swe-agi-submit: exit when ready and MoonHarbor
-    #|will evaluate your final files once against the full suite.
+  let manifest = "version = 1\nimage = \"\{image}\"\n"
+  let rules =
+    #|Implement in new .mbt files. New subpackages and import-only moon.pkg files are allowed.
+    #|Keep moon.mod, original source, specs, tests and fixtures fixed.
+  let note = match service {
+    None => {
+      @fs.write_text(dest + "/task.toml", manifest)
+      (
+        $|## MoonHarbor execution (overrides upstream submission instructions)
+        $|You are already in the \{name} module. Use `moon test` for public tests.
+        $|\{rules}
+        $|Do not invoke swe-agi-submit: exit when ready and MoonHarbor
+        $|will evaluate your final files once against the full suite.
+      )
+    }
+    Some(service) => {
+      @fs.write_text(
+        dest + "/task.toml",
+        manifest + "compose = \"compose.yaml\"\n",
+      )
+      @fs.write_text(dest + "/compose.yaml", compose_file(name, image))
+      @fs.mkdir(dest + "/server")
+      @fs.write_text(dest + "/server/server.mbtx", service.server)
+      @fs.mkdir(dest + "/tools")
+      let client = dest + "/tools/swe-agi-submit"
+      @fs.write_text(client, service.submit)
+      @process.run("chmod", ["755", client]) |> ignore
+      (
+        $|## MoonHarbor execution (overrides upstream submission instructions)
+        $|You are already in the \{name} module (`/work`). Use `moon test` for public tests.
+        $|An evaluation server holds the full suite (public and private tests).
+        $|Submit your current files to it with:
+        $|
+        $|    /moonharbor/tools/swe-agi-submit --project \{name}
+        $|
+        $|It reports the test summary and up to five failures (names only for
+        $|private tests). One submission runs at a time. Submissions are optional
+        $|and do not count: when you exit, MoonHarbor grades your final files once
+        $|against the full suite, the same way the server does.
+        $|\{rules}
+      )
+    }
+  }
   @fs.write_text(
     dest + "/instruction.md",
     @fs.read_text(src + "/TASK.md") + "\n\n" + note + "\n",
   )
-  let script = dest + "/verify.sh"
-  let header =
-    #|set -eu
-    #|export HOME=/tmp
-    #|suite=$(mktemp -d) || exit 2
-    #|cd "$suite" || exit 2
-    #|base64 -d > suite.tar.gz <<'ARCHIVE' || exit 2
-  @fs.write_text(script, header + "\n")
-  // Stream the archive to disk, not through a large in-memory string.
-  let archive = dest + "/suite.tar.gz"
+  @fs.write_text(dest + "/verify.sh", launcher)
+  let assets = dest + "/verifier"
+  @fs.mkdir(assets)
+  @fs.write_text(assets + "/verify.mbtx", verifier)
+  let archive = assets + "/suite.tar.gz"
   @process.run("tar", ["--no-xattrs", "-czf", archive, "-C", work, "."], extra_env={
     "COPYFILE_DISABLE": "1",
   })
   |> ignore
-  @process.run("base64", [], stdin=FromFile(archive), stdout=AppendFile(script))
-  |> ignore
-  @fs.remove(archive)
-  let footer =
-    #|ARCHIVE
-    #|tar -xzf suite.tar.gz || exit 2
-    #|rm suite.tar.gz
-    #|exec moon run - <<'VERIFY'
-  @fs.write_text(
-    script,
-    "\n" + footer + "\n" + verifier + "\nVERIFY\n",
-    append=true,
-  )
   for file in hidden {
     @fs.remove(file, recursive=true)
   }
@@ -145,6 +207,7 @@ async fn main {
   let names = []
   let mut out = ".moonharbor/swe-agi"
   let mut image = "moonharbor-swe-agi:local"
+  let mut server = true
   let mut i = 1
   while i < args.length() {
     let arg = args[i]
@@ -159,9 +222,10 @@ async fn main {
         }
         i += 1
       }
+      "--no-server" => server = false
       "--help" | "-h" => {
         println(
-          "moon run datasets/swe_agi/import.mbtx -- SOURCE [SUITE ...] [--out DIR] [--image IMAGE]",
+          "moon run datasets/swe_agi/import.mbtx -- SOURCE [SUITE ...] [--out DIR] [--image IMAGE] [--no-server]",
         )
         return
       }
@@ -199,6 +263,29 @@ async fn main {
     fail("choose a new output directory outside the source tree")
   }
   let verifier = @fs.read_text("datasets/swe_agi/verify.mbtx")
+  let launcher = @fs.read_text("datasets/swe_agi/verify.sh")
+  // The client is upstream's docker/submit.py, next to tasks/ or server_data/.
+  let service = if server {
+    let mut found = None
+    for path in [root + "/../docker/submit.py", root + "/../submit.py"] {
+      if found is None && @fs.can_read(path) {
+        found = Some(path)
+      }
+    }
+    guard found is Some(submit) else {
+      fail(
+        "missing upstream docker/submit.py next to " +
+        root +
+        "; use --no-server for a single container",
+      )
+    }
+    Some(Service::{
+      server: @fs.read_text("datasets/swe_agi/server.mbtx"),
+      submit: @fs.read_text(submit),
+    })
+  } else {
+    None
+  }
   let tmp = @process.run(
       "mktemp",
       ["-d", base + "/.import.XXXXXXXX"],
@@ -210,7 +297,7 @@ async fn main {
   errdefer @fs.remove(tmp, recursive=true)
   for name in selected {
     println("Importing " + name)
-    convert(root, tmp + "/" + name, name, image, verifier)
+    convert(root, tmp + "/" + name, name, image, verifier, launcher, service)
   }
   @fs.rename(tmp, out, replace=false)
   println("Dataset: " + out)

@@ -8,7 +8,7 @@ async test "exactly one invocation precedes independent grading" {
     },
     () => {
       assert_eq(calls, 1)
-      { passed: false, reward: 0.5, detail: "partial", }
+      { passed: false, reward: 0.5, detail: "partial", tests: None, }
     },
   )
   assert_eq(result.score.reward, 0.5)
@@ -21,7 +21,7 @@ async test "nonzero agent exit cannot earn a score" {
   let failed = try {
     run_trial(() => 1, () => {
       graded = true
-      { passed: true, reward: 1.0, detail: "", }
+      { passed: true, reward: 1.0, detail: "", tests: None, }
     })
     |> ignore
     false

@@ -6,7 +6,7 @@ import {
 }
 
 // Values
-pub async fn verify(String, String) -> @score.Score
+pub async fn verify(String, String, String) -> @score.Score
 
 // Errors
 

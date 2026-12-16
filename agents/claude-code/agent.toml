@@ -1,0 +1,3 @@
+version = 1
+image = "moonharbor-claude-code:2.1.348"
+runtime = "docker"

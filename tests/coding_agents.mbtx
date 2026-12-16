@@ -1,0 +1,321 @@
+----
+import {
+  "moonbitlang/core/async",
+  "moonbitlang/core/async/http",
+  "moonbitlang/core/async/socket",
+  "moonbitlang/core/async/process",
+  "moonbitlang/core/encoding/utf8",
+  "moonbitlang/core/json",
+  "moonbitlang/core/env",
+  "moonbitlang/core/async/fs",
+}
+----
+
+///|
+/// The installed coding CLIs and the API each one speaks.
+let agents : Array[(String, String)] = [
+  ("codex", "moonharbor-codex:0.178.0"),
+  ("claude-code", "moonharbor-claude-code:2.1.348"),
+  ("pi", "moonharbor-pi:0.73.1"),
+]
+
+///|
+/// Build each image, then run its real entrypoint against a loopback-only
+/// streaming model: one shell command, then a final answer. Pass agent names
+/// to check only those.
+async fn main {
+  let args = @env.args()
+  if args.length() > 1 && args[1] == "inside" {
+    inside(args[2])
+    return
+  }
+  let uid = @process.run("id", ["-u"], stdout=Collect)
+    .stdout_text()
+    .trim()
+    .to_owned()
+  let wanted = args[1:].to_owned()
+  for entry in agents {
+    let (name, image) = entry
+    if !wanted.is_empty() && !wanted.contains(name) {
+      continue
+    }
+    @process.run("./moonharbor", ["build", "agents/" + name]) |> ignore
+    @process.run(
+      "docker",
+      [
+        "run", "--rm", "-i", "--network=none", "--memory=1g", "--user", uid, "--tmpfs",
+        "/work:mode=1777", "-w", "/work", "--entrypoint", "moon", image, "run", "-",
+        "--", "inside", name,
+      ],
+      stdin=FromFile("tests/coding_agents.mbtx"),
+    )
+    |> ignore
+    println(name + ": ok")
+  }
+}
+
+///|
+let command = "echo 'Hello, MoonBit!' > greeting.txt"
+
+///|
+fn sse(events : Array[(String, Json)]) -> String {
+  let out = StringBuilder()
+  for e in events {
+    if !e.0.is_empty() {
+      out.write_string("event: " + e.0 + "\n")
+    }
+    out.write_string("data: " + e.1.stringify() + "\n\n")
+  }
+  out.to_string()
+}
+
+///|
+/// Chat Completions: a `bash` call, then the answer.
+fn chat(first : Bool) -> String {
+  let delta : Json = if first {
+    {
+      "role": "assistant",
+      "content": "Writing.",
+      "tool_calls": [
+        {
+          "index": 0,
+          "id": "call_1",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": ({ "command": command } : Json).stringify(),
+          },
+        },
+      ],
+    }
+  } else {
+    { "role": "assistant", "content": "TEST_ANSWER" }
+  }
+  let finish = if first { "tool_calls" } else { "stop" }
+  sse([
+    ("", { "choices": [{ "index": 0, "delta": delta, "finish_reason": Json::null() }] }),
+    (
+      "",
+      {
+        "choices": [{ "index": 0, "delta": {}, "finish_reason": finish }],
+        "usage": { "prompt_tokens": 100, "completion_tokens": 10 },
+      },
+    ),
+  ]) +
+  "data: [DONE]\n\n"
+}
+
+///|
+/// Responses: an `exec_command` call, then the answer.
+fn responses(first : Bool) -> String {
+  let item : Json = if first {
+    {
+      "type": "function_call",
+      "id": "fc_1",
+      "call_id": "call_1",
+      "name": "exec_command",
+      "arguments": ({ "cmd": command } : Json).stringify(),
+      "status": "completed",
+    }
+  } else {
+    {
+      "type": "message",
+      "id": "msg_1",
+      "role": "assistant",
+      "status": "completed",
+      "content": [{ "type": "output_text", "text": "TEST_ANSWER", "annotations": [] }],
+    }
+  }
+  let id = if first { "resp_1" } else { "resp_2" }
+  let response : Json = {
+    "id": id,
+    "object": "response",
+    "status": "completed",
+    "model": "custom-model",
+    "output": [item],
+    "usage": {
+      "input_tokens": 100,
+      "input_tokens_details": { "cached_tokens": 40 },
+      "output_tokens": 10,
+      "output_tokens_details": { "reasoning_tokens": 0 },
+      "total_tokens": 110,
+    },
+  }
+  sse([
+    (
+      "response.created",
+      {
+        "type": "response.created",
+        "response": { "id": id, "object": "response", "status": "in_progress", "output": [] },
+      },
+    ),
+    (
+      "response.output_item.done",
+      { "type": "response.output_item.done", "output_index": 0, "item": item },
+    ),
+    ("response.completed", { "type": "response.completed", "response": response }),
+  ])
+}
+
+///|
+/// Anthropic Messages: a `Bash` call, then the answer.
+fn messages(first : Bool) -> String {
+  let usage : Json = {
+    "input_tokens": 100,
+    "cache_read_input_tokens": 30,
+    "cache_creation_input_tokens": 0,
+    "output_tokens": 10,
+  }
+  let start : (String, Json) = (
+    "message_start",
+    {
+      "type": "message_start",
+      "message": {
+        "id": if first { "msg_1" } else { "msg_2" },
+        "type": "message",
+        "role": "assistant",
+        "model": "custom-model",
+        "content": [],
+        "stop_reason": Json::null(),
+        "usage": usage,
+      },
+    },
+  )
+  fn block(index : Int, block : Json, delta : Json) -> Array[(String, Json)] {
+    [
+    (
+      "content_block_start",
+      { "type": "content_block_start", "index": index, "content_block": block },
+    ),
+    (
+      "content_block_delta",
+      { "type": "content_block_delta", "index": index, "delta": delta },
+    ),
+    ("content_block_stop", { "type": "content_block_stop", "index": index }),
+  ]
+  }
+  let events : Array[(String, Json)] = [start]
+  if first {
+    events.append(
+      block(0, { "type": "text", "text": "" }, {
+        "type": "text_delta",
+        "text": "Writing.",
+      }),
+    )
+    events.append(
+      block(
+        1,
+        { "type": "tool_use", "id": "toolu_1", "name": "Bash", "input": {} },
+        {
+          "type": "input_json_delta",
+          "partial_json": ({ "command": command, "description": "Write greeting" } : Json).stringify(),
+        },
+      ),
+    )
+  } else {
+    events.append(
+      block(0, { "type": "text", "text": "" }, {
+        "type": "text_delta",
+        "text": "TEST_ANSWER",
+      }),
+    )
+  }
+  events.append([
+    (
+      "message_delta",
+      {
+        "type": "message_delta",
+        "delta": { "stop_reason": if first { "tool_use" } else { "end_turn" } },
+        "usage": { "output_tokens": 10 },
+      },
+    ),
+    ("message_stop", { "type": "message_stop" }),
+  ])
+  sse(events)
+}
+
+///|
+async fn inside(name : String) -> Unit {
+  @fs.write_text("/tmp/instruction.md", "test-instruction")
+  let server = @http.Server(@socket.Addr::parse("127.0.0.1:0"))
+  defer server.close()
+  let paths : Array[String] = []
+  @async.with_timeout(120000, () => {
+    @async.with_task_group(group => {
+      group.spawn(no_wait=true, () => {
+        server.run_forever(
+          (req, conn) => {
+            let text = @utf8.decode(conn.read_all())
+            let path = match req.path.find("?") {
+              Some(i) => req.path[:i].to_owned()
+              None => req.path
+            }
+            paths.push(path)
+            guard text.contains("test-instruction") &&
+              text.contains("\"custom-model\"") else {
+              conn.send_response(400, "Bad Request")
+              return
+            }
+            // Later requests carry the command's result.
+            let first = !text.contains("function_call_output") &&
+              !text.contains("tool_result") &&
+              !text.contains("\"role\":\"tool\"")
+            let body = match path {
+              "/v1/chat/completions" => chat(first)
+              "/v1/responses" => responses(first)
+              "/v1/messages" => messages(first)
+              _ => {
+                conn.send_response(404, "Not Found")
+                return
+              }
+            }
+            conn.send_response(200, "OK", extra_headers={
+              "Content-Type": "text/event-stream",
+            })
+            conn.write(@utf8.encode(body))
+          },
+          allow_failure=true,
+        )
+      })
+      |> ignore
+      let port = server.local_addr().port
+      let env : Map[String, String] = {
+        "MOONHARBOR_MODEL": "custom-model",
+        "MOONHARBOR_INSTRUCTION": "/tmp/instruction.md",
+        "MOONHARBOR_STEPS": "4",
+        "OPENAI_API_KEY": "dummy",
+        "OPENAI_BASE_URL": "http://127.0.0.1:\{port}/v1",
+        "ANTHROPIC_API_KEY": "dummy",
+        "ANTHROPIC_BASE_URL": "http://127.0.0.1:\{port}",
+      }
+      let result = @process.run(
+        "moon",
+        ["run", "--target-dir", "/tmp/\{name}-build", "/opt/agent.mbtx"],
+        stdout=Collect,
+        extra_env=env,
+        accepted_exit_code=_ => true,
+      )
+      let stdout = result.stdout_text()
+      let events = stdout
+        .split("\n")
+        .filter(l => !l.is_empty())
+        .map(l => try @json.parse(l.to_owned()) catch { _ => Json::null() })
+        .collect()
+      guard result.exit_code == 0 &&
+        events
+        .iter()
+        .any(e => e is { "event": { "type": "step", "response": "TEST_ANSWER", .. }, .. }) &&
+        events
+        .iter()
+        .any(e => e is { "event": { "type": "tool", "error": false, .. }, .. }) &&
+        events
+        .iter()
+        .any(e => e is { "event": { "type": "result", "status": "completed", .. }, .. }) &&
+        @fs.read_text("/work/greeting.txt") == "Hello, MoonBit!\n" else {
+        fail(
+          "\{name} exited \{result.exit_code}; requests \{paths.join(" ")}:\n\{stdout}",
+        )
+      }
+    })
+  })
+}

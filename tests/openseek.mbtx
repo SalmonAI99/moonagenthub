@@ -1,0 +1,94 @@
+----
+import {
+  "moonbitlang/core/async",
+  "moonbitlang/core/async/http",
+  "moonbitlang/core/async/socket",
+  "moonbitlang/core/async/process",
+  "moonbitlang/core/encoding/utf8",
+  "moonbitlang/core/json",
+  "moonbitlang/core/env",
+  "moonbitlang/core/async/fs",
+}
+----
+
+///|
+/// Run the actual image entrypoint with a loopback-only streaming model.
+async fn main {
+  if @env.args().length() == 1 {
+    @process.run("./moonharbor", ["build", "agents/openseek"]) |> ignore
+    let uid = @process.run("id", ["-u"], stdout=Collect)
+      .stdout_text()
+      .trim()
+      .to_owned()
+    @process.run(
+      "docker",
+      [
+        "run", "--rm", "-i", "--network=none", "--memory=512m", "--user", uid, "-w",
+        "/work", "--entrypoint", "moon", "moonharbor-openseek:0.9.2", "run", "-",
+        "--", "inside",
+      ],
+      stdin=FromFile("tests/openseek.mbtx"),
+    )
+    |> ignore
+    return
+  }
+  @fs.write_text("/tmp/instruction.md", "test-instruction")
+  let server = @http.Server(@socket.Addr::parse("127.0.0.1:0"))
+  defer server.close()
+  let mut seen = false
+  @async.with_timeout(30000, () => {
+    @async.with_task_group(group => {
+      group.spawn(no_wait=true, () => {
+        server.run_forever(
+          (req, conn) => {
+            let text = @utf8.decode(conn.read_all())
+            let body = @json.parse(text)
+            seen = req.path == "/v1/chat/completions" &&
+              body is { "model": "custom-model", .. } &&
+              text.contains("test-instruction")
+            let response =
+              #|data: {"choices":[{"index":0,"delta":{"role":"assistant","content":"TEST_ANSWER"},"finish_reason":null}]}
+              #|
+              #|data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}
+              #|
+              #|data: [DONE]
+            conn.send_response(200, "OK", extra_headers={
+              "Content-Type": "text/event-stream",
+            })
+            conn.write(@utf8.encode(response + "\n\n"))
+          },
+          allow_failure=true,
+        )
+      })
+      |> ignore
+      let result = @process.run(
+        "moon",
+        ["run", "--target-dir", "/tmp/openseek-build", "/opt/agent.mbtx"],
+        stdout=Collect,
+        extra_env={
+          "MOONHARBOR_MODEL": "custom-model",
+          "MOONHARBOR_INSTRUCTION": "/tmp/instruction.md",
+          "MOONHARBOR_STEPS": "2",
+          "OPENAI_API_KEY": "dummy",
+          "OPENAI_BASE_URL": "http://127.0.0.1:\{server.local_addr().port}/v1",
+          "OPENSEEK_RETRY_ATTEMPTS": "1",
+        },
+      )
+      assert_true(seen)
+      // The session is replayed as MoonHarbor events: one step per model
+      // reply, then the run's result.
+      let events = result
+        .stdout_text()
+        .split("\n")
+        .filter(l => !l.is_empty())
+        .map(l => try @json.parse(l.to_owned()) catch { _ => Json::null() })
+        .collect()
+      assert_true(
+        events.iter().any(e => e is { "event": { "type": "step", "response": "TEST_ANSWER", .. }, .. }),
+      )
+      assert_true(
+        events.iter().any(e => e is { "event": { "type": "result", "status": "completed", .. }, .. }),
+      )
+    })
+  })
+}

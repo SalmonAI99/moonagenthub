@@ -8,7 +8,17 @@ pub async fn cleanup(String) -> Unit nocancel
 
 pub async fn docker(Array[String], input? : String) -> (Int32, String, String)
 
+pub fn network_hint(String) -> String
+
+pub let relay_vars : Array[String]
+
 pub async fn resolve_image(String) -> String
+
+pub fn services_network(String) -> String
+
+pub async fn with_inference(String, String, Array[String], async (String) -> Int32, services? : String) -> Int32
+
+pub async fn[X] with_services(String, String, String, String, String, async (String) -> X) -> X
 
 // Errors
 

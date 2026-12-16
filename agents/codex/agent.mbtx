@@ -1,0 +1,373 @@
+----
+import {
+  "moonbitlang/core/async",
+  "moonbitlang/core/async/fs",
+  "moonbitlang/core/async/process",
+  "moonbitlang/core/encoding/utf8",
+  "moonbitlang/core/env",
+  "moonbitlang/core/json",
+}
+----
+
+///|
+/// Codex settings live outside /work, so they are not graded or saved.
+let codex_home = "/home/agent/.codex"
+
+///|
+/// Long tool inputs and outputs are cut to keep the trajectory small.
+let max_chars = 20000
+
+///|
+fn clip(text : String) -> String {
+  if text.length() <= max_chars {
+    return text
+  }
+  let kept = String::from_array(text.iter().take(max_chars).collect())
+  kept + "\n… (\{text.length() - max_chars} more characters)"
+}
+
+///|
+fn text(json : Json?) -> String {
+  match json {
+    Some(String(s)) => s
+    Some(Null) | None => ""
+    Some(other) => other.stringify()
+  }
+}
+
+///|
+fn number(json : Json?) -> Double {
+  match json {
+    Some(Number(n, ..)) => n
+    _ => 0.0
+  }
+}
+
+///|
+/// One MoonHarbor trajectory record per line on stdout. Codex events carry no
+/// time, so each is stamped when it arrives.
+fn emit(event : Json) -> Unit {
+  let record : Json = { "time_ms": @env.now().to_double(), "event": event }
+  println(record.stringify())
+}
+
+///|
+/// The Responses base Codex calls, ending in `/v1`, from a host, a `/v1` base
+/// or a full `/chat/completions` URL. The default is the OpenAI API.
+fn base_url(base : String) -> String raise {
+  let url = base.strip_suffix("/").unwrap_or(base[:]).to_owned()
+  if url.is_empty() {
+    return "https://api.openai.com/v1"
+  }
+  guard url.has_prefix("https://") || url.has_prefix("http://") else {
+    fail("OPENAI_BASE_URL must be an HTTP(S) URL")
+  }
+  if url.strip_suffix("/chat/completions") is Some(full) {
+    return full.to_owned()
+  }
+  if url.has_suffix("/v1") {
+    url
+  } else {
+    url + "/v1"
+  }
+}
+
+///|
+/// A provider of our own, so the endpoint and key come from MoonHarbor's
+/// variables and never from a login. JSON strings are valid TOML strings.
+fn config(model : String, base : String, keyed : Bool, offline : Bool) -> String {
+  let q = (s : String) => Json::string(s).stringify()
+  let lines = [
+    "model = \{q(model)}", "model_provider = \"moonharbor\"", "approval_policy = \"never\"",
+    "sandbox_mode = \"danger-full-access\"",
+  ]
+  if offline {
+    lines.push("web_search = \"disabled\"")
+  }
+  lines.append([
+    "", "[model_providers.moonharbor]", "name = \"MoonHarbor\"", "base_url = \{q(base)}",
+    "wire_api = \"responses\"",
+  ])
+  if keyed {
+    lines.push("env_key = \"OPENAI_API_KEY\"")
+  }
+  lines.join("\n") + "\n"
+}
+
+///|
+/// OpenAI-style counts, as the ATIF exporter reads them. Codex reports
+/// `input_tokens` including the cached part.
+fn usage_of(u : Json) -> Json {
+  {
+    "prompt_tokens": Json::number(number(u.get_field("input_tokens"))),
+    "completion_tokens": Json::number(number(u.get_field("output_tokens"))),
+    "prompt_tokens_details": {
+      "cached_tokens": Json::number(number(u.get_field("cached_input_tokens"))),
+    },
+  }
+}
+
+///|
+fn Json::get_field(self : Json, key : String) -> Json? {
+  match self {
+    Object(m) => m.get(key)
+    _ => None
+  }
+}
+
+///|
+/// Turns `codex exec --json` events into MoonHarbor events. Codex reports
+/// completed items, not model replies: each message is a `step`, with any
+/// reasoning before it; reasoning followed by an action is a `step` of its own.
+/// Commands, patches and MCP calls are `tool` events.
+struct Converter {
+  mut reasoning : Array[String]
+  mut steps : Int
+  mut input : Double
+  mut cached : Double
+  mut output : Double
+  mut counted : Bool
+  mut failure : String?
+}
+
+///|
+fn Converter::new() -> Converter {
+  {
+    reasoning: [],
+    steps: 0,
+    input: 0.0,
+    cached: 0.0,
+    output: 0.0,
+    counted: false,
+    failure: None,
+  }
+}
+
+///|
+fn Converter::step(self : Converter, response : String) -> Unit {
+  self.steps += 1
+  emit({
+    "type": "step",
+    "index": self.steps,
+    "response": response,
+    "reasoning": clip(self.reasoning.join("\n\n")),
+  })
+  self.reasoning = []
+}
+
+///|
+/// Reasoning that led to an action becomes the step the action belongs to.
+fn Converter::tool(self : Converter, event : Json) -> Unit {
+  if !self.reasoning.is_empty() {
+    self.step("")
+  }
+  emit(event)
+}
+
+///|
+fn Converter::item(self : Converter, item : Json) -> Unit {
+  let id = text(item.get_field("id"))
+  match text(item.get_field("type")) {
+    "agent_message" => self.step(text(item.get_field("text")))
+    "reasoning" =>
+      if text(item.get_field("text")) is t && !t.is_empty() {
+        self.reasoning.push(t)
+      }
+    "command_execution" => {
+      let command = text(item.get_field("command"))
+      let code = item.get_field("exit_code")
+      self.tool({
+        "type": "tool",
+        "id": id,
+        "name": "exec_command",
+        "input": clip(command),
+        "arguments": { "command": clip(command) },
+        "output": clip(text(item.get_field("aggregated_output"))),
+        "code": code.unwrap_or(Json::null()),
+        "error": !(code is Some(Number(0.0, ..))),
+      })
+    }
+    "file_change" => {
+      let changes = item.get_field("changes").unwrap_or(Json::array([]))
+      let status = text(item.get_field("status"))
+      self.tool({
+        "type": "tool",
+        "id": id,
+        "name": "apply_patch",
+        "input": clip(changes.stringify()),
+        "arguments": { "changes": changes },
+        "output": status,
+        "error": status == "failed",
+      })
+    }
+    "mcp_tool_call" => {
+      let name = text(item.get_field("server")) + "." + text(item.get_field("tool"))
+      let failed = !(item.get_field("error") is (Some(Null) | None))
+      self.tool({
+        "type": "tool",
+        "id": id,
+        "name": name,
+        "arguments": match item.get_field("arguments") {
+          Some(Object(_) as a) => a
+          other => { "raw": other.unwrap_or(Json::null()) }
+        },
+        "output": clip(
+          text(item.get_field(if failed { "error" } else { "result" })),
+        ),
+        "error": failed,
+      })
+    }
+    "web_search" =>
+      self.tool({
+        "type": "tool",
+        "id": id,
+        "name": "web_search",
+        "arguments": { "query": text(item.get_field("query")) },
+        "output": "",
+      })
+    "error" =>
+      emit({
+        "type": "codex",
+        "kind": "error",
+        "message": clip(text(item.get_field("message"))),
+      })
+    kind => emit({ "type": "codex", "kind": kind })
+  }
+}
+
+///|
+fn Converter::line(self : Converter, line : String) -> Unit {
+  let record = @json.parse(line) catch { _ => return }
+  match record {
+    { "type": "item.completed", "item": item, .. } => self.item(item)
+    { "type": "turn.completed", "usage": u, .. } => {
+      self.counted = true
+      self.input += number(u.get_field("input_tokens"))
+      self.cached += number(u.get_field("cached_input_tokens"))
+      self.output += number(u.get_field("output_tokens"))
+    }
+    { "type": "turn.failed", "error": e, .. } => {
+      let message = clip(text(e.get_field("message")))
+      self.failure = Some(message)
+      emit({ "type": "terminal", "status": "failed", "message": message })
+    }
+    { "type": "error", "message": m, .. } =>
+      emit({ "type": "terminal", "status": "error", "message": clip(text(Some(m))) })
+    _ => ()
+  }
+}
+
+///|
+fn Converter::finish(self : Converter, code : Int) -> Unit {
+  if !self.reasoning.is_empty() {
+    self.step("")
+  }
+  let usage = if self.counted {
+    usage_of({
+      "input_tokens": Json::number(self.input),
+      "cached_input_tokens": Json::number(self.cached),
+      "output_tokens": Json::number(self.output),
+    })
+  } else {
+    Json::null()
+  }
+  let (status, reason) = match self.failure {
+    Some(message) => ("failed", message)
+    None if code != 0 => ("failed", "exit \{code}")
+    None => ("completed", "")
+  }
+  emit({
+    "type": "result",
+    "status": status,
+    "reason": reason,
+    "steps": self.steps,
+    "usage": usage,
+  })
+}
+
+///|
+async fn main {
+  let model = @env.get_env_var("MOONHARBOR_MODEL").unwrap_or("")
+  guard !model.trim().is_empty() else { fail("Codex requires --model") }
+  guard @env.get_env_var("MOONHARBOR_INSTRUCTION") is Some(path) else {
+    fail("missing trial instruction path")
+  }
+  let base = base_url(@env.get_env_var("OPENAI_BASE_URL").unwrap_or(""))
+  let keyed = @env.get_env_var("OPENAI_API_KEY") is Some(k) && !k.is_empty()
+  let offline = @env.get_env_var("MOONHARBOR_INFERENCE_ONLY") == Some("1")
+  @fs.mkdir(codex_home, recursive=true) catch { _ => () }
+  @fs.write_text(codex_home + "/config.toml", config(model, base, keyed, offline))
+  let policy = if offline {
+    "Implement from the supplied specification and workspace. Use only the standard library and task-supplied dependencies. Do not search for or download community modules or reference implementations; external network access is disabled.\n\n"
+  } else {
+    ""
+  }
+  let task = policy + @fs.read_text(path)
+  let converter = Converter::new()
+  let code = Ref(1)
+  @async.with_task_group(group => {
+    // Events stream as they happen, so a timeout keeps the steps so far.
+    // Codex's own log stays in agent.stderr.
+    let child = @process.spawn(
+      group,
+      "codex",
+      [
+        "exec", "--json", "--skip-git-repo-check", "--dangerously-bypass-approvals-and-sandbox",
+        "--ephemeral", "--color", "never", "-C", "/work", "-m", model, "--", task,
+      ],
+      extra_env={ "CODEX_HOME": codex_home, "SHELL": "/bin/bash" },
+      stdin=Empty,
+      stdout=Collect,
+      accepted_exit_code=_ => true,
+    )
+    defer child.stdout.close()
+    while child.stdout.read_until(b"\n") is Some(line) {
+      converter.line(@utf8.decode_lossy(line))
+    }
+    code.val = child.wait()
+  })
+  converter.finish(code.val)
+  @env.exit(code.val)
+}
+
+///|
+test "the provider points at a /v1 base" {
+  assert_eq(base_url(""), "https://api.openai.com/v1")
+  assert_eq(base_url("http://inference:8080/v1"), "http://inference:8080/v1")
+  assert_eq(base_url("https://h/"), "https://h/v1")
+  assert_eq(base_url("https://h/custom/chat/completions"), "https://h/custom")
+  let toml = config("m\"x", "https://h/v1", true, true)
+  assert_true(toml.contains("model = \"m\\\"x\""))
+  assert_true(toml.contains("web_search = \"disabled\""))
+  assert_true(toml.contains("env_key = \"OPENAI_API_KEY\""))
+  assert_false(config("m", "https://h/v1", false, false).contains("env_key"))
+}
+
+///|
+test "items become steps and tool calls" {
+  let c = Converter::new()
+  // emit prints; here we only check the bookkeeping the runner relies on.
+  c.line("{\"type\":\"thread.started\",\"thread_id\":\"t\"}")
+  c.line(
+    "{\"type\":\"item.completed\",\"item\":{\"id\":\"item_0\",\"type\":\"reasoning\",\"text\":\"Plan\"}}",
+  )
+  assert_eq(c.reasoning, ["Plan"])
+  c.line(
+    "{\"type\":\"item.completed\",\"item\":{\"id\":\"item_1\",\"type\":\"command_execution\",\"command\":\"ls\",\"aggregated_output\":\"\",\"exit_code\":0,\"status\":\"completed\"}}",
+  )
+  assert_eq(c.steps, 1)
+  assert_eq(c.reasoning, [])
+  c.line(
+    "{\"type\":\"item.completed\",\"item\":{\"id\":\"item_2\",\"type\":\"agent_message\",\"text\":\"Done\"}}",
+  )
+  c.line(
+    "{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":200,\"cached_input_tokens\":80,\"output_tokens\":20}}",
+  )
+  c.line("not json")
+  assert_eq(c.steps, 2)
+  assert_eq(c.input, 200.0)
+  assert_eq(c.cached, 80.0)
+  assert_eq(c.failure, None)
+  c.line("{\"type\":\"turn.failed\",\"error\":{\"message\":\"boom\"}}")
+  assert_eq(c.failure, Some("boom"))
+}

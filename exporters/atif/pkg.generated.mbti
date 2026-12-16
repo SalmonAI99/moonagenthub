@@ -1,0 +1,31 @@
+// Generated using `moon info`, DON'T EDIT IT
+package "moonharbor/platform/exporters/atif"
+
+import {
+  "moonbitlang/core/json",
+}
+
+// Values
+pub fn iso_time(Int64) -> String
+
+pub fn parse_output(String) -> Array[@json.Json]
+
+pub let schema_version : String
+
+pub fn trajectory(Trial, Array[@json.Json]) -> @json.Json
+
+// Errors
+
+// Types and methods
+pub(all) struct Trial {
+  id : String
+  agent : String
+  model : String
+  instruction : String
+  reason : String
+  error : String
+}
+
+// Type aliases
+
+// Traits

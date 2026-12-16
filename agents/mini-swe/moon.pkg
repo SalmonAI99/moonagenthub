@@ -1,10 +1,12 @@
 import {
   "moonbitlang/core/env",
+  "moonbitlang/core/encoding/utf8",
   "moonbitlang/core/json",
   "moonbitlang/async",
   "moonbitlang/async/fs",
   "moonbitlang/async/process",
   "mizchi/llm",
+  "mizchi/llm/ffi",
   "mizchi/llm/openai",
 }
 

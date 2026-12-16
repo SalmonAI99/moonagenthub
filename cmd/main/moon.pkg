@@ -2,11 +2,13 @@ import {
   "mizchi/admiral",
   "moonbitlang/core/argparse",
   "moonharbor/platform/core/trial",
+  "moonharbor/platform/core/score",
   "moonharbor/platform/engine/runner",
   "moonharbor/platform/engine/scheduler",
   "moonharbor/platform/datasets/generic",
   "moonharbor/platform/environment/docker",
   "moonharbor/platform/exporters/jsonl",
+  "moonharbor/platform/exporters/atif",
   "moonharbor/platform/viewer/terminal",
   "moonharbor/platform/viewer/web",
   "moonbitlang/async/fs",
@@ -14,7 +16,12 @@ import {
   "moonbitlang/core/env",
   "moonbitlang/core/encoding/hex",
   "moonbitlang/core/json",
+  "moonbitlang/core/string",
   "moonbit-community/toml",
 }
+
+import {
+  "moonbitlang/async",
+} for "wbtest"
 
 pkgtype(kind: "executable")

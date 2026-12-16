@@ -1,0 +1,301 @@
+----
+import {
+  "moonbitlang/core/async/http",
+  "moonbitlang/core/async/fs",
+  "moonbitlang/core/async/socket",
+  "moonbitlang/core/env",
+  "moonbitlang/core/encoding/utf8",
+  "moonbitlang/core/json",
+}
+----
+
+///|
+/// Do not enable provider-side search tools through a chat request.
+fn chat_only(body : Json, model : String) -> Bool {
+  guard body is { "model": String(id), "messages": Array(_), .. } && id == model else {
+    return false
+  }
+  match body {
+    { "web_search_options": _, .. }
+    | { "plugins": _, .. }
+    | { "enable_search": true, .. } => false
+    { "tools": Array(tools), .. } =>
+      tools.iter().all(t => t is { "type": "function", .. })
+    _ => true
+  }
+}
+
+///|
+/// Responses tools the client runs itself. Hosted tools (web search, file
+/// search, code interpreter, remote MCP, ...) and stored prompts are refused.
+fn client_tool(tool : Json) -> Bool {
+  match tool {
+    { "type": "function" | "custom" | "local_shell", .. } => true
+    // Codex groups some of its own function tools into namespaces.
+    { "type": "namespace", "tools": Array(tools), .. } =>
+      tools.iter().all(client_tool)
+    _ => false
+  }
+}
+
+///|
+fn responses_only(body : Json, model : String) -> Bool {
+  guard body is { "model": String(id), "input": String(_) | Array(_), .. } &&
+    id == model else {
+    return false
+  }
+  match body {
+    { "prompt": _, .. } => false
+    { "tools": Array(tools), .. } => tools.iter().all(client_tool)
+    _ => true
+  }
+}
+
+///|
+/// Anthropic Messages, also for `count_tokens`. Client tools have no `type`
+/// or `custom`; server tools (`web_search_…`, `web_fetch_…`,
+/// `code_execution_…`), MCP servers and containers are refused.
+fn messages_only(body : Json, model : String) -> Bool {
+  guard body is { "model": String(id), "messages": Array(_), .. } && id == model else {
+    return false
+  }
+  match body {
+    { "mcp_servers": _, .. } | { "container": _, .. } => false
+    { "tools": Array(tools), .. } =>
+      tools
+      .iter()
+      .all(t => t is Object(fields) &&
+        (fields.get("type") is (None | Some(String("custom")))))
+    _ => true
+  }
+}
+
+///|
+/// A header value forwarded unchanged: dates and comma-separated beta names.
+fn token_list(value : String) -> Bool {
+  !value.is_empty() &&
+  value.length() <= 1024 &&
+  value
+  .iter()
+  .all(c => c is ('a'..='z' | 'A'..='Z' | '0'..='9' | '-' | '_' | '.' | ','))
+}
+
+///|
+/// The OpenAI-compatible base ending in `/v1`, from a host, a `/v1` base or a
+/// full `/chat/completions` URL.
+fn openai_base(base : String) -> String {
+  let url = base.strip_suffix("/").unwrap_or(base[:]).to_owned()
+  if url.strip_suffix("/chat/completions") is Some(full) {
+    return full.to_owned()
+  }
+  if url.has_suffix("/v1") {
+    url
+  } else {
+    url + "/v1"
+  }
+}
+
+///|
+/// The Anthropic host, without `/v1`; the default is the public API.
+fn anthropic_base(base : String) -> String {
+  let url = base.strip_suffix("/").unwrap_or(base[:]).to_owned()
+  let url = url.strip_suffix("/v1").unwrap_or(url[:]).to_owned()
+  if url.is_empty() {
+    "https://api.anthropic.com"
+  } else {
+    url
+  }
+}
+
+///|
+/// One accepted route: its upstream URL, headers and request check.
+priv struct Route {
+  url : String
+  headers : @http.Headers
+  check : (Json, String) -> Bool
+}
+
+///|
+fn route(
+  path : String,
+  incoming : @http.Headers,
+  openai : String?,
+  openai_key : String?,
+  anthropic : String?,
+  anthropic_key : String?,
+) -> Route? {
+  let json_headers = () => {
+    let h : @http.Headers = { "Content-Type": "application/json" }
+    h
+  }
+  match path {
+    "/v1/chat/completions" | "/v1/responses" => {
+      guard openai is Some(base) else { return None }
+      let headers = json_headers()
+      if openai_key is Some(key) {
+        headers["Authorization"] = "Bearer " + key
+      }
+      if path == "/v1/chat/completions" {
+        Some({ url: base + "/chat/completions", headers, check: chat_only })
+      } else {
+        Some({ url: base + "/responses", headers, check: responses_only })
+      }
+    }
+    "/v1/messages" | "/v1/messages/count_tokens" => {
+      guard anthropic is Some(base) else { return None }
+      let headers = json_headers()
+      if anthropic_key is Some(key) {
+        headers["x-api-key"] = key
+      }
+      headers["anthropic-version"] = match incoming.get("anthropic-version") {
+        Some(v) if token_list(v) => v
+        _ => "2023-06-01"
+      }
+      if incoming.get("anthropic-beta") is Some(v) && token_list(v) {
+        headers["anthropic-beta"] = v
+      }
+      Some({ url: base + path, headers, check: messages_only })
+    }
+    _ => None
+  }
+}
+
+///|
+fn nonempty(name : String) -> String? {
+  match @env.get_env_var(name) {
+    Some(v) if !v.is_empty() => Some(v)
+    _ => None
+  }
+}
+
+///|
+/// Only fixed model endpoints are reachable. Never proxy the incoming URL,
+/// arbitrary headers, redirects, or arbitrary HTTP methods.
+async fn main {
+  let server = @http.Server(@socket.Addr::parse("0.0.0.0:8080"))
+  defer server.close()
+  let openai = nonempty("OPENAI_BASE_URL").map(openai_base)
+  let openai_key = nonempty("OPENAI_API_KEY")
+  let anthropic_key = nonempty("ANTHROPIC_API_KEY")
+  let anthropic = match nonempty("ANTHROPIC_BASE_URL") {
+    Some(base) => Some(anthropic_base(base))
+    None => anthropic_key.map(_ => anthropic_base(""))
+  }
+  let model = @env.get_env_var("MOONHARBOR_MODEL").unwrap_or("")
+  @fs.write_text("/tmp/ready", "ready")
+  server.run_forever(
+    (req, conn) => {
+      // Clients may add a query (Claude Code sends `?beta=true`); it is dropped.
+      let path = match req.path.find("?") {
+        Some(i) => req.path[:i].to_owned()
+        None => req.path
+      }
+      guard req.meth is Post &&
+        route(path, req.headers, openai, openai_key, anthropic, anthropic_key)
+        is Some(r) else {
+        conn.send_response(403, "Forbidden")
+        return
+      }
+      let body = @json.parse(@utf8.decode(conn.read_all())) catch {
+        _ => Json::null()
+      }
+      guard (r.check)(body, model) else {
+        conn.send_response(400, "Invalid inference request")
+        return
+      }
+      let upstream = @http.post_stream(r.url, headers=r.headers) catch {
+        _ => {
+          conn.send_response(502, "Inference endpoint unavailable")
+          return
+        }
+      }
+      defer upstream.close()
+      upstream.write(@utf8.encode(body.stringify()))
+      let response = upstream.end_request()
+      let content = response.headers
+        .get("Content-Type")
+        .unwrap_or("application/json")
+      conn.send_response(response.code, response.reason, extra_headers={
+        "Content-Type": content,
+      })
+      while upstream.read() is Some(bytes) {
+        conn.write(bytes)
+        conn.flush_partial_data()
+      }
+    },
+    allow_failure=true,
+  )
+}
+
+///|
+test "responses accept client tools and refuse hosted ones" {
+  let tools : Json = [
+    { "type": "function", "name": "exec_command" },
+    {
+      "type": "namespace",
+      "name": "goals",
+      "tools": [{ "type": "function", "name": "create_goal" }],
+    },
+  ]
+  assert_true(responses_only({ "model": "m", "input": [], "tools": tools }, "m"))
+  assert_false(responses_only({ "model": "x", "input": [] }, "m"))
+  assert_false(
+    responses_only(
+      { "model": "m", "input": "hi", "tools": [{ "type": "web_search" }] },
+      "m",
+    ),
+  )
+  assert_false(
+    responses_only(
+      {
+        "model": "m",
+        "input": "hi",
+        "tools": [{ "type": "namespace", "tools": [{ "type": "mcp" }] }],
+      },
+      "m",
+    ),
+  )
+  assert_false(
+    responses_only({ "model": "m", "input": "hi", "prompt": { "id": "p" } }, "m"),
+  )
+}
+
+///|
+test "messages accept client tools and refuse server tools" {
+  assert_true(
+    messages_only(
+      {
+        "model": "m",
+        "messages": [],
+        "tools": [{ "name": "Bash" }, { "type": "custom", "name": "Read" }],
+      },
+      "m",
+    ),
+  )
+  assert_false(
+    messages_only(
+      {
+        "model": "m",
+        "messages": [],
+        "tools": [{ "type": "web_search_20250305", "name": "web_search" }],
+      },
+      "m",
+    ),
+  )
+  assert_false(
+    messages_only({ "model": "m", "messages": [], "mcp_servers": [] }, "m"),
+  )
+  assert_false(messages_only({ "model": "other", "messages": [] }, "m"))
+}
+
+///|
+test "upstream bases accept the usual spellings" {
+  assert_eq(openai_base("https://h/"), "https://h/v1")
+  assert_eq(openai_base("https://h/v1/"), "https://h/v1")
+  assert_eq(openai_base("https://h/api/v1/chat/completions"), "https://h/api/v1")
+  assert_eq(openai_base("https://h/custom/chat/completions"), "https://h/custom")
+  assert_eq(anthropic_base(""), "https://api.anthropic.com")
+  assert_eq(anthropic_base("https://proxy/v1/"), "https://proxy")
+  assert_true(token_list("claude-code-20250219,context-management-2025-06-27"))
+  assert_false(token_list("a\r\nx-injected: 1"))
+}

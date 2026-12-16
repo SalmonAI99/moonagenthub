@@ -1,0 +1,3 @@
+version = 1
+image = "moonharbor-pi:0.73.1"
+runtime = "docker"

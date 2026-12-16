@@ -15,8 +15,13 @@ async fn emit(dir : String, event : @event.RunnerEvent) -> Unit {
 }
 
 ///|
-/// Import completed agent streams and derive optional step metadata.
-async fn import_logs(dir : String, outcome : @trial.Outcome) -> @trial.Outcome {
+/// Import completed agent streams and derive optional step metadata. Also
+/// returns the parsed stdout records, for the ATIF trajectory.
+async fn import_logs(
+  dir : String,
+  outcome : @trial.Outcome,
+) -> (@trial.Outcome, Array[Json]) {
+  let output = []
   let mut steps = 0
   let mut reason = outcome.reason
   let logs = StringBuilder()
@@ -31,6 +36,9 @@ async fn import_logs(dir : String, outcome : @trial.Outcome) -> @trial.Outcome {
       }
       let event = @event.adapt(line.to_owned())
       if stream == "stdout" {
+        if event is { "data": data, .. } {
+          output.push(data)
+        }
         match event {
           { "data": { "event": { "type": "step", .. }, .. }, .. } => steps += 1
           { "data": { "event": { "type": "step_limit", .. }, .. }, .. } if reason ==
@@ -48,5 +56,18 @@ async fn import_logs(dir : String, outcome : @trial.Outcome) -> @trial.Outcome {
     append=true,
     create_mode=OpenOrCreate,
   )
-  { ..outcome, steps, reason, }
+  ({ ..outcome, steps, reason, }, output)
+}
+
+///|
+/// Write the trial's trajectory in ATIF (Agent Trajectory Interchange
+/// Format), next to the raw `trajectory.jsonl`.
+async fn write_atif(
+  dir : String,
+  trial : @atif.Trial,
+  output : Array[Json],
+) -> Unit {
+  let json = @atif.trajectory(trial, output)
+  @fs.write_file(dir + "/trajectory.json.tmp", json.stringify(indent=2))
+  @fs.rename(dir + "/trajectory.json.tmp", dir + "/trajectory.json")
 }

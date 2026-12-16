@@ -2,6 +2,7 @@
 package "moonharbor/platform/core/score"
 
 import {
+  "moonbitlang/core/debug",
   "moonbitlang/core/json",
 }
 
@@ -10,12 +11,48 @@ import {
 // Errors
 
 // Types and methods
+#derive(Eq, @debug.Debug, @json.FromJson, @json.ToJson)
+pub(all) struct Case {
+  suite : String
+  name : String
+  status : Status
+  message : String
+}
+
+#derive(@debug.Debug, @json.FromJson, @json.ToJson)
+pub(all) struct Report {
+  version : Int32
+  tests : Array[Case]
+}
+pub fn Report::counts(Self) -> Tests
+pub fn Report::parse(String) -> Self raise
+
 #derive(@json.FromJson, @json.ToJson)
 pub(all) struct Score {
   passed : Bool
   reward : Double
   detail : String
+  tests : Tests?
 }
+
+#derive(Eq, @debug.Debug)
+pub(all) enum Status {
+  Passed
+  Failed
+  Skipped
+}
+pub impl @json.FromJson for Status
+pub impl @json.ToJson for Status
+
+#derive(Eq, @debug.Debug, @json.FromJson, @json.ToJson)
+pub(all) struct Tests {
+  total : Int32
+  passed : Int32
+  failed : Int32
+  skipped : Int32
+}
+pub fn Tests::fraction(Self) -> Double
+pub fn Tests::from_summary(String) -> Self?
 
 // Type aliases
 

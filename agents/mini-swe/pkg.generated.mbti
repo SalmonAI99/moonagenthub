@@ -6,6 +6,7 @@ package "moonharbor/mini-swe"
 // Errors
 
 // Types and methods
+type Reply
 
 // Type aliases
 

@@ -19,7 +19,7 @@ fn evaluation(
         "agent",
         short='a',
         required=true,
-        description="Repeatable: exec:path, source directory, docker:dir, OCI, hub:tag, nop or oracle. Host code must be trusted.",
+        description="Repeatable. Docker: source directory, docker:dir, OCI, hub:tag, mini-swe, openseek, codex, claude-code or pi. Trusted host only: local:dir or exec:path. Baselines: nop or oracle.",
       ),
     )
   }
@@ -53,7 +53,7 @@ fn evaluation(
     @admiral.string(
       "agent-network",
       default=Some("none"),
-      description="Docker agent network: none or bridge",
+      description="Docker agent network: none, inference-only or bridge",
     ),
     @admiral.string(
       "agent-env",
@@ -121,9 +121,48 @@ let app : @admiral.CliApp = {
           ),
         ],
       ),
-      @admiral.command(name="view", description="Render a local HTML report", positionals=[
-        job,
-      ]),
+      @admiral.command(
+        name="view",
+        description="Browse local results in the MoonHarbor Hub (all jobs, or one)",
+        positionals=[job],
+        options=[
+          @admiral.int(
+            "port",
+            short='p',
+            default=Some(8080),
+            description="Port",
+          ),
+          @admiral.bool(
+            "static",
+            description="Write the job's single-file index.html report instead",
+          ),
+        ],
+      ),
+      @admiral.command(
+        name="atif",
+        description="Write each trial's trajectory.json (ATIF) from its saved output",
+        positionals=[job],
+      ),
+      @admiral.command(
+        name="upload",
+        description="Open a pull request adding a job's results to the registry",
+        positionals=[job],
+        options=[
+          @admiral.string(
+            "benchmark",
+            description="Benchmark ID (default: inferred from the dataset)",
+          ),
+          @admiral.string("agent", description="Only this agent's trials"),
+          @admiral.string(
+            "registry",
+            description="Registry git URL (default: MOONHARBOR_REGISTRY or SalmonAI99/moonBench-submissions)",
+          ),
+          @admiral.bool(
+            "dry-run",
+            description="Package into <job>/upload without committing",
+          ),
+        ],
+      ),
       @admiral.command(
         name="init",
         description="Create a development project",

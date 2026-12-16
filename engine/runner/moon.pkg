@@ -3,6 +3,7 @@ import {
   "moonharbor/platform/core/trial",
   "moonharbor/platform/core/score",
   "moonharbor/platform/core/event",
+  "moonharbor/platform/exporters/atif",
   "moonharbor/platform/engine/resource",
   "moonharbor/platform/engine/submission",
   "moonharbor/platform/environment/local",

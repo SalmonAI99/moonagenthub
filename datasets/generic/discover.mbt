@@ -18,10 +18,22 @@ pub async fn discover(root : String) -> Array[@task.Task] {
     guard @fs.can_read(path + "/verify.sh") else {
       fail(path + ": missing verify.sh")
     }
+    let compose = match optional(path + "/task.toml", "compose") {
+      None => ""
+      Some(file) => {
+        guard compose_path(file) && @fs.can_read(path + "/" + file) else {
+          fail(
+            path + ": compose must name a readable file in the task directory",
+          )
+        }
+        @fs.realpath(path + "/" + file)
+      }
+    }
     tasks.push(@task.Task::{
       path,
       instruction: @fs.read_file(path + "/instruction.md").text(),
       image: images[tag],
+      compose,
     })
   }
   guard !tasks.is_empty() else { fail("no tasks found: " + root) }

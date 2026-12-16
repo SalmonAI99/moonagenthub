@@ -11,7 +11,7 @@ import {
 ----
 
 ///|
-/// The stub makes no external requests. Two replies solve the greeting task.
+/// Exercise length recovery before returning two usable replies.
 async fn stub(req : @http.RequestHeader, conn : @http.ServerConnection) -> Unit {
   assert_eq(req.path, "/v1/chat/completions")
   let body = @json.parse(@utf8.decode(conn.read_all()))
@@ -19,14 +19,27 @@ async fn stub(req : @http.RequestHeader, conn : @http.ServerConnection) -> Unit 
     fail("missing chat prompt")
   }
   assert_true(prompt.has_prefix("You are a software maintenance agent"))
-  let reply = if prompt.contains("$ echo ") {
+  assert_true(body is { "max_tokens": 8192, .. })
+  let truncated = !prompt.contains("$ echo ") &&
+    !prompt.contains("hit the generation limit")
+  let reply = if truncated {
+    ""
+  } else if prompt.contains("$ echo ") {
     "DONE"
   } else {
     "```sh\necho 'Hello, MoonBit!' > greeting.txt\n```"
   }
   let response : Json = {
     "choices": [
-      { "index": 0, "message": { "role": "assistant", "content": reply } },
+      {
+        "index": 0,
+        "finish_reason": if truncated {
+          "length"
+        } else {
+          "stop"
+        },
+        "message": { "role": "assistant", "content": reply },
+      },
     ],
   }
   conn.send_response(200, "OK", extra_headers={
@@ -172,6 +185,7 @@ async fn model_and_hub(vars : Map[String, String]) -> Unit {
   defer server.close()
   vars["OPENAI_BASE_URL"] = "http://127.0.0.1:\{server.local_addr().port}/v1"
   vars["OPENAI_API_KEY"] = "local-test"
+  vars["MINI_SWE_MAX_TOKENS"] = "8192"
   @async.with_task_group(group => {
     // A completion client may close its keep-alive connection between requests.
     group.spawn(no_wait=true, () => server.run_forever(stub, allow_failure=true))
@@ -179,9 +193,24 @@ async fn model_and_hub(vars : Map[String, String]) -> Unit {
     let options = [
       "--model", "stub", "--dataset", "examples/tasks/greeting", "--steps", "6",
     ]
-    for agent in ["react", "examples/moonagent"] {
+    for agent in ["local:agents/mini-swe", "examples/moonagent"] {
       let job = run(vars, ["run", "-a", agent] + options)
       assert_true(read(job + "/summary.json") is { "passed": 1, .. })
+      let trials = job + "/trials/"
+      let atif = read(trials + @fs.readdir(trials)[0] + "/trajectory.json")
+      assert_true(atif is { "schema_version": "ATIF-v1.7", "steps": [_, _, ..], .. })
+      // Mini-SWE reports its replies and commands: they must reach ATIF.
+      if agent == "local:agents/mini-swe" {
+        guard atif is { "steps": Array(steps), .. } else { fail("no steps") }
+        assert_true(
+          steps.iter().any(s => s is { "source": "agent", "tool_calls": [{ "function_name": "shell", .. }], .. }),
+        )
+      }
+      guard read(job + "/job.json")
+        is { "agents": [{ "image": String(img), .. }], .. } else {
+        fail("missing agent image")
+      }
+      assert_eq(img.is_empty(), agent.has_prefix("local:"))
     }
     let job = run(vars, ["publish", "examples/moonagent"] + options)
     assert_true(read(job + "/summary.json") is { "passed": 1, .. })
@@ -194,7 +223,7 @@ async fn model_and_hub(vars : Map[String, String]) -> Unit {
     cli(vars, ["pull", name]) |> ignore
     let job = run(
       vars,
-      ["compare", "-a", "agents/mini-swe", "-a", name] + options,
+      ["compare", "-a", "local:agents/mini-swe", "-a", name] + options,
     )
     let images = []
     let steps : Array[Int32] = []

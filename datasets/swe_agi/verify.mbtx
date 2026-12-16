@@ -9,20 +9,71 @@ import {
 ----
 
 ///|
-/// Walk existing packages only. Never replace trusted files or follow agent links.
+/// Permit dependency declarations but not package options, hooks or target filters.
+fn imports_only(text : String) -> Bool {
+  let mut inside = false
+  for line in text.split("\n") {
+    let part = line.split("//").collect()[0].trim()
+    if part.is_empty() {
+      continue
+    }
+    let rest = if inside {
+      part
+    } else {
+      guard part.strip_prefix("import") is Some(after) &&
+        after.trim().strip_prefix("{") is Some(body) else {
+        return false
+      }
+      inside = true
+      body
+    }
+    if rest.contains("{") {
+      return false
+    }
+    if rest.contains("}") {
+      guard rest.strip_suffix("}") is Some(entries) && !entries.contains("}") else {
+        return false
+      }
+      inside = false
+    }
+  }
+  !inside
+}
+
+///|
+/// Restore the submitted package tree without replacing trusted source or tests.
 async fn submit(work : String, suite : String) -> Unit {
-  let in_package = @fs.can_read(suite + "/moon.pkg")
+  let pkg = work + "/moon.pkg"
+  let dest = suite + "/moon.pkg"
+  if @fs.exists(pkg) && @fs.kind(pkg, follow_symlink=false) is Regular {
+    let text = @fs.read_text(pkg)
+    if !@fs.exists(dest) || @fs.read_text(dest) != text {
+      if imports_only(text) {
+        @fs.write_text(dest, text)
+      }
+    }
+  }
+  let in_package = @fs.can_read(dest)
   for name in @fs.readdir(work) {
-    if name.has_prefix(".") || name == "_build" || name == "target" {
+    if name.has_prefix(".") ||
+      name == "_build" ||
+      name == "target" ||
+      name == "specs" ||
+      name.has_suffix("_priv_test") ||
+      name.has_suffix("_pub_test") {
       continue
     }
     let source = work + "/" + name
     let target = suite + "/" + name
     match @fs.kind(source, follow_symlink=false) {
-      Directory =>
-        if @fs.exists(target) && @fs.kind(target) is Directory {
+      Directory => {
+        if !@fs.exists(target) {
+          @fs.mkdir(target)
+        }
+        if @fs.kind(target, follow_symlink=false) is Directory {
           submit(source, target)
         }
+      }
       Regular if in_package &&
         name.has_suffix(".mbt") &&
         !name.has_suffix("_test.mbt") &&
@@ -34,14 +85,135 @@ async fn submit(work : String, suite : String) -> Unit {
 }
 
 ///|
+/// Private test diagnostics can reveal hidden inputs; report only their names.
+fn case_json(
+  suite : String,
+  name : String,
+  failed : Bool,
+  message : String,
+) -> Json {
+  let private = suite.contains("_priv_test")
+  {
+    "suite": suite,
+    "name": name,
+    "status": if failed {
+      "failed"
+    } else {
+      "passed"
+    },
+    "message": if failed && !private {
+      String::from_array(message.iter().take(2000).collect())
+    } else {
+      ""
+    },
+  }
+}
+
+///|
+/// Optional per-test report for MoonHarbor; grading never depends on it.
+async fn write_report(cases : Array[Json]) -> Unit {
+  guard @env.get_env_var("MOONHARBOR_REPORT") is Some(path) &&
+    cases.length() > 0 else {
+    return
+  }
+  let report : Json = { "version": 1, "tests": Json::array(cases) }
+  @fs.write_text(path, report.stringify())
+}
+
+///|
+/// Parse `  1. pkg file.mbt:2 index=0 name="..."` from `moon test --outline`.
+fn outline_entry(line : String) -> (String, String, String, String)? {
+  let parts = line.trim().split(" ").collect()
+  guard parts.length() >= 4 &&
+    parts[0].has_suffix(".") &&
+    parts[2].split(":").collect() is [file, ..] &&
+    parts[3].strip_prefix("index=") is Some(index) else {
+    return None
+  }
+  let rest = parts[4:].to_owned().map(p => p.to_owned()).join(" ")
+  let name = match rest.strip_prefix("name=\"") {
+    Some(quoted) =>
+      quoted
+      .strip_suffix("\"")
+      .map(n => n.to_owned())
+      .unwrap_or(quoted.to_owned())
+      .replace_all(old="\\\"", new="\"")
+      .replace_all(old="\\\\", new="\\")
+    None => ""
+  }
+  let name = if name.is_empty() { "#" + index.to_owned() } else { name }
+  Some((parts[1].to_owned(), file.to_owned(), index.to_owned(), name))
+}
+
+///|
+/// Join the outline with `--test-failure-json` records. Skip the report unless
+/// the counts agree with the summary line, e.g. when tests were skipped.
+async fn moon_report(log : String, total : Int32, failed : Int32) -> Unit {
+  let failures : Map[String, String] = Map([])
+  for line in log.split("\n") {
+    guard line.has_prefix("{") else { continue }
+    let record = @json.parse(line.to_owned()) catch { _ => continue }
+    guard record
+      is {
+        "package": String(pkg),
+        "filename": String(file),
+        "index": String(index),
+        ..
+      } else {
+      continue
+    }
+    let message = match record {
+      { "message": String(m), .. } => m
+      _ => ""
+    }
+    failures["\{pkg} \{file} \{index}"] = message
+  }
+  let outline = @process.run(
+    "moon",
+    ["test", "--outline"],
+    stdout=Collect,
+    stderr=Collect,
+    accepted_exit_code=_ => true,
+  )
+  let cases = []
+  let mut seen = 0
+  for line in @utf8.decode_lossy(outline.stdout_binary()).split("\n") {
+    guard outline_entry(line.to_owned()) is Some((pkg, file, index, name)) else {
+      continue
+    }
+    let message = failures.get("\{pkg} \{file} \{index}")
+    if message is Some(_) {
+      seen += 1
+    }
+    cases.push(case_json(file, name, message is Some(_), message.unwrap_or("")))
+  }
+  if cases.length() == total && seen == failed {
+    write_report(cases)
+  }
+}
+
+///|
 /// Some upstream runners exit successfully even when individual cases failed.
 async fn custom_grade() -> Int32 {
   let result = @process.run("python3", ["try.py", "--json"], stdout=Collect)
   let mut summary = Json::null()
+  let cases = []
   for line in result.stdout_text().split("\n") {
     let event = @json.parse(line) catch { _ => continue }
     if event is { "summary": true, .. } {
       summary = event
+    } else if event
+      is { "test_name": String(name), "status": String(status), .. } {
+      let file = match event {
+        { "test_file": String(f), .. } => f
+        _ => ""
+      }
+      let suite = file.split("/").collect().last().unwrap_or("").to_owned()
+      let message = match event {
+        { "message": String(m), .. } => m
+        _ => if status == "pass" { "" } else { status }
+      }
+      cases.push(case_json(suite, name, status != "pass", message))
     }
   }
   guard summary is { "passed": passed, "total": total, .. } else {
@@ -51,6 +223,9 @@ async fn custom_grade() -> Int32 {
   let ok : Int32 = @json.from_json(passed)
   guard n > 0 && ok >= 0 && ok <= n else { fail("invalid SWE-AGI test counts") }
   println(summary.stringify())
+  if cases.length() == n {
+    write_report(cases)
+  }
   if ok == n {
     0
   } else {
@@ -62,7 +237,11 @@ async fn custom_grade() -> Int32 {
 async fn grade() -> Int32 {
   submit("/work", ".")
   let custom = @fs.can_read("try.py")
-  let args = if custom { ["test", "--build-only"] } else { ["test"] }
+  let args = if custom {
+    ["test", "--build-only"]
+  } else {
+    ["test", "--test-failure-json"]
+  }
   let log = @fs.tmpdir(prefix="mh-grading-")
   defer @fs.remove(log, recursive=true)
   let path = log + "/tests.log"
@@ -92,6 +271,9 @@ async fn grade() -> Int32 {
     let bad : Int32 = @json.from_json(@json.parse(failed))
     println(line)
     guard total > 0 && ok + bad == total else { return 2 }
+    moon_report(@fs.read_text(path), total, bad) catch {
+      e => println("test report skipped: \{e}")
+    }
     if bad > 0 {
       return 1
     }

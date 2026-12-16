@@ -6,9 +6,13 @@ import {
 }
 
 // Values
+pub fn compose_path(String) -> Bool
+
 pub async fn discover(String) -> Array[@task.Task]
 
 pub async fn manifest(String, String) -> String
+
+pub async fn optional(String, String) -> String?
 
 // Errors
 

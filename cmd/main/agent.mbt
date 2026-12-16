@@ -67,9 +67,19 @@ async fn resolve_agent(name : String) -> Agent {
   if name.strip_prefix("docker:") is Some(path) {
     return build(path.to_owned())
   }
+  if name.strip_prefix("local:") is Some(path) {
+    guard native_agent(path.to_owned()) else {
+      fail("local: requires a trusted moonbit-native source directory")
+    }
+    return build_local(path.to_owned())
+  }
   match name {
     "oracle" | "nop" => { name, image: "", transport: Builtin, }
-    "react" => build_local("agents/mini-swe")
+    "mini-swe" | "react" => build("agents/mini-swe")
+    "openseek" => build("agents/openseek")
+    "codex" => build("agents/codex")
+    "claude-code" | "claude" => build("agents/claude-code")
+    "pi" => build("agents/pi")
     _ if name.has_prefix("exec:") => {
       let exe = @fs.realpath(name[5:])
       guard @fs.can_execute(exe) else { fail("not executable: " + exe) }
@@ -77,11 +87,7 @@ async fn resolve_agent(name : String) -> Agent {
     }
     _ =>
       if @fs.can_read(name + "/agent.toml") {
-        if native_agent(name) {
-          build_local(name)
-        } else {
-          build(name)
-        }
+        build(name)
       } else {
         image_agent(name, resolve_image(name))
       }

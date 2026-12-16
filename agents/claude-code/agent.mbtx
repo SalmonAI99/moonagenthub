@@ -1,0 +1,370 @@
+----
+import {
+  "moonbitlang/core/async",
+  "moonbitlang/core/async/fs",
+  "moonbitlang/core/async/process",
+  "moonbitlang/core/encoding/utf8",
+  "moonbitlang/core/env",
+  "moonbitlang/core/json",
+}
+----
+
+///|
+/// Long tool inputs and outputs are cut to keep the trajectory small.
+let max_chars = 20000
+
+///|
+fn clip(text : String) -> String {
+  if text.length() <= max_chars {
+    return text
+  }
+  let kept = String::from_array(text.iter().take(max_chars).collect())
+  kept + "\n… (\{text.length() - max_chars} more characters)"
+}
+
+///|
+fn text(json : Json?) -> String {
+  match json {
+    Some(String(s)) => s
+    Some(Null) | None => ""
+    Some(other) => other.stringify()
+  }
+}
+
+///|
+fn number(json : Json?) -> Double {
+  match json {
+    Some(Number(n, ..)) => n
+    _ => 0.0
+  }
+}
+
+///|
+fn Json::get_field(self : Json, key : String) -> Json? {
+  match self {
+    Object(m) => m.get(key)
+    _ => None
+  }
+}
+
+///|
+/// One MoonHarbor trajectory record per line on stdout, stamped on arrival.
+fn emit(event : Json) -> Unit {
+  let record : Json = { "time_ms": @env.now().to_double(), "event": event }
+  println(record.stringify())
+}
+
+///|
+/// OpenAI-style counts, as the ATIF exporter reads them. Anthropic reports
+/// cache reads and writes apart from `input_tokens`.
+fn usage_of(u : Json?) -> Json {
+  guard u is Some(Object(_) as u) else { return Json::null() }
+  let cached = number(u.get_field("cache_read_input_tokens"))
+  let prompt = number(u.get_field("input_tokens")) +
+    cached +
+    number(u.get_field("cache_creation_input_tokens"))
+  {
+    "prompt_tokens": Json::number(prompt),
+    "completion_tokens": Json::number(number(u.get_field("output_tokens"))),
+    "prompt_tokens_details": { "cached_tokens": Json::number(cached) },
+  }
+}
+
+///|
+/// The text of a tool result: a string, or a list of content blocks.
+fn content_text(content : Json?) -> String {
+  match content {
+    Some(Array(blocks)) =>
+      blocks
+      .iter()
+      .map(b => match b {
+        { "type": "text", "text": String(t), .. } => t
+        { "type": kind, .. } => "[\{text(Some(kind))}]"
+        other => other.stringify()
+      })
+      .collect()
+      .join("\n")
+    other => text(other)
+  }
+}
+
+///|
+/// What a tool was asked to do: its description, and the command or arguments.
+fn describe_call(input : Json) -> (String, String) {
+  guard input is Object(fields) else { return ("", clip(input.stringify())) }
+  let description = text(fields.get("description"))
+  let detail = match fields.get("command") {
+    Some(String(command)) => command
+    _ => {
+      let rest = Map::from_array(
+        fields.to_array().filter(kv => kv.0 != "description"),
+      )
+      Json::object(rest).stringify()
+    }
+  }
+  (description, clip(detail))
+}
+
+///|
+/// Tool arguments with long strings clipped, for the ATIF trajectory.
+fn arguments_of(input : Json) -> Json {
+  guard input is Object(fields) else { return { "raw": input } }
+  Json::object(
+    Map::from_array(
+      fields
+      .to_array()
+      .map(kv => match kv.1 {
+        String(s) => (kv.0, Json::string(clip(s)))
+        v => (kv.0, v)
+      }),
+    ),
+  )
+}
+
+///|
+/// Turns `claude -p --output-format stream-json` records into MoonHarbor
+/// events. Claude Code prints one `assistant` record per content block, all
+/// sharing the reply's message id and usage, so blocks are gathered into one
+/// `step` per reply; tool results become `tool` events.
+struct Converter {
+  calls : Map[String, (String, Json)]
+  mut id : String
+  mut response : Array[String]
+  mut reasoning : Array[String]
+  mut usage : Json
+  mut steps : Int
+  mut result : Bool
+}
+
+///|
+fn Converter::new() -> Converter {
+  {
+    calls: {},
+    id: "",
+    response: [],
+    reasoning: [],
+    usage: Json::null(),
+    steps: 0,
+    result: false,
+  }
+}
+
+///|
+/// Emit the reply gathered so far, if any.
+fn Converter::flush(self : Converter) -> Unit {
+  guard !self.id.is_empty() else { return }
+  self.steps += 1
+  emit({
+    "type": "step",
+    "index": self.steps,
+    "response": self.response.join("\n\n"),
+    "reasoning": clip(self.reasoning.join("\n\n")),
+    "usage": self.usage,
+  })
+  self.id = ""
+  self.response = []
+  self.reasoning = []
+}
+
+///|
+fn Converter::line(self : Converter, line : String) -> Unit {
+  let record = @json.parse(line) catch { _ => return }
+  match record {
+    { "type": "assistant", "message": message, .. } => {
+      let id = text(message.get_field("id"))
+      if id != self.id {
+        self.flush()
+        self.id = if id.is_empty() { "reply" } else { id }
+        self.usage = usage_of(message.get_field("usage"))
+      }
+      guard message.get_field("content") is Some(Array(blocks)) else { return }
+      for block in blocks {
+        match block {
+          { "type": "text", "text": String(t), .. } => self.response.push(t)
+          { "type": "thinking", "thinking": String(t), .. } =>
+            self.reasoning.push(t)
+          { "type": "tool_use", "id": String(call), "name": String(name), .. } =>
+            self.calls[call] = (
+              name,
+              block.get_field("input").unwrap_or(Json::object({})),
+            )
+          _ => ()
+        }
+      }
+    }
+    { "type": "user", "message": message, .. } => {
+      self.flush()
+      guard message.get_field("content") is Some(Array(blocks)) else { return }
+      for block in blocks {
+        guard block is { "type": "tool_result", .. } else { continue }
+        let id = text(block.get_field("tool_use_id"))
+        let (name, input) = self.calls
+          .get(id)
+          .unwrap_or(("", Json::object({})))
+        let (description, detail) = describe_call(input)
+        emit({
+          "type": "tool",
+          "id": id,
+          "name": name,
+          "description": description,
+          "input": detail,
+          "arguments": arguments_of(input),
+          "output": clip(content_text(block.get_field("content"))),
+          "error": block.get_field("is_error") is Some(True),
+        })
+      }
+    }
+    { "type": "result", .. } => {
+      self.flush()
+      self.result = true
+      let status = text(record.get_field("subtype"))
+      if status == "error_max_turns" {
+        emit({ "type": "step_limit" })
+      }
+      let failed = record.get_field("is_error") is Some(True)
+      if failed {
+        emit({
+          "type": "terminal",
+          "status": "error",
+          "message": clip(text(record.get_field("result"))),
+        })
+      }
+      emit({
+        "type": "result",
+        "status": if failed || status != "success" { status } else { "completed" },
+        "reason": match record.get_field("terminal_reason") {
+          Some(String(r)) => r
+          _ => text(record.get_field("stop_reason"))
+        },
+        "steps": record.get_field("num_turns").unwrap_or(Json::null()),
+        "cost_usd": record.get_field("total_cost_usd").unwrap_or(Json::null()),
+        "usage": usage_of(record.get_field("usage")),
+      })
+    }
+    { "type": "system", "subtype": String(kind), .. } if kind != "init" =>
+      emit({ "type": "claude", "kind": kind })
+    _ => ()
+  }
+}
+
+///|
+async fn main {
+  let model = @env.get_env_var("MOONHARBOR_MODEL").unwrap_or("")
+  guard !model.trim().is_empty() else { fail("Claude Code requires --model") }
+  guard @env.get_env_var("MOONHARBOR_INSTRUCTION") is Some(path) else {
+    fail("missing trial instruction path")
+  }
+  let offline = @env.get_env_var("MOONHARBOR_INFERENCE_ONLY") == Some("1")
+  let policy = if offline {
+    "Implement from the supplied specification and workspace. Use only the standard library and task-supplied dependencies. Do not search for or download community modules or reference implementations; external network access is disabled.\n\n"
+  } else {
+    ""
+  }
+  let task = policy + @fs.read_text(path)
+  let steps = @env.get_env_var("MOONHARBOR_STEPS").unwrap_or("20")
+  let args = [
+    "-p", "--output-format", "stream-json", "--verbose", "--model", model, "--max-turns",
+    steps, "--dangerously-skip-permissions",
+  ]
+  // Web tools call server-side search, which the relay refuses.
+  if offline {
+    args.append(["--disallowedTools", "WebSearch", "WebFetch"])
+  }
+  args.append(["--", task])
+  // Every model role uses the requested model: the relay accepts no other.
+  let vars : Map[String, String] = {
+    "ANTHROPIC_MODEL": model,
+    "ANTHROPIC_SMALL_FAST_MODEL": model,
+    "ANTHROPIC_DEFAULT_HAIKU_MODEL": model,
+    "ANTHROPIC_DEFAULT_SONNET_MODEL": model,
+    "ANTHROPIC_DEFAULT_OPUS_MODEL": model,
+    "CLAUDE_CODE_SUBAGENT_MODEL": model,
+    "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+    "DISABLE_AUTOUPDATER": "1",
+    // The container is the sandbox, also when the workspace owner is root.
+    "IS_SANDBOX": "1",
+    "SHELL": "/bin/bash",
+  }
+  let converter = Converter::new()
+  let code = Ref(1)
+  @async.with_task_group(group => {
+    // Records stream as they happen, so a timeout keeps the steps so far.
+    let child = @process.spawn(
+      group,
+      "claude",
+      args,
+      extra_env=vars,
+      stdin=Empty,
+      stdout=Collect,
+      cwd="/work",
+      accepted_exit_code=_ => true,
+    )
+    defer child.stdout.close()
+    while child.stdout.read_until(b"\n") is Some(line) {
+      converter.line(@utf8.decode_lossy(line))
+    }
+    code.val = child.wait()
+  })
+  converter.flush()
+  if !converter.result {
+    emit({
+      "type": "result",
+      "status": "failed",
+      "reason": "exit \{code.val}",
+      "steps": converter.steps,
+    })
+  }
+  @env.exit(code.val)
+}
+
+///|
+test "content blocks of one reply form one step" {
+  let c = Converter::new()
+  // emit prints; here we only check the bookkeeping the runner relies on.
+  c.line("{\"type\":\"system\",\"subtype\":\"init\"}")
+  c.line(
+    "{\"type\":\"assistant\",\"message\":{\"id\":\"msg_1\",\"content\":[{\"type\":\"text\",\"text\":\"Writing.\"}],\"usage\":{\"input_tokens\":100,\"cache_read_input_tokens\":30,\"output_tokens\":10}}}",
+  )
+  c.line(
+    "{\"type\":\"assistant\",\"message\":{\"id\":\"msg_1\",\"content\":[{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"Bash\",\"input\":{\"command\":\"ls\",\"description\":\"List\"}}],\"usage\":{\"input_tokens\":100,\"cache_read_input_tokens\":30,\"output_tokens\":10}}}",
+  )
+  assert_eq(c.steps, 0)
+  assert_eq(c.response, ["Writing."])
+  assert_eq(
+    c.usage,
+    {
+      "prompt_tokens": 130,
+      "completion_tokens": 10,
+      "prompt_tokens_details": { "cached_tokens": 30 },
+    },
+  )
+  c.line(
+    "{\"type\":\"user\",\"message\":{\"content\":[{\"tool_use_id\":\"toolu_1\",\"type\":\"tool_result\",\"content\":\"a.mbt\",\"is_error\":false}]}}",
+  )
+  assert_eq(c.steps, 1)
+  assert_eq(c.response, [])
+  c.line(
+    "{\"type\":\"assistant\",\"message\":{\"id\":\"msg_2\",\"content\":[{\"type\":\"text\",\"text\":\"Done\"}]}}",
+  )
+  c.line(
+    "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"num_turns\":2}",
+  )
+  assert_eq(c.steps, 2)
+  assert_true(c.result)
+}
+
+///|
+test "describe_call keeps the description apart from the command" {
+  assert_eq(
+    describe_call({ "command": "moon test", "description": "Run tests" }),
+    ("Run tests", "moon test"),
+  )
+  assert_eq(
+    describe_call({ "file_path": "a.mbt" }),
+    ("", "{\"file_path\":\"a.mbt\"}"),
+  )
+  assert_eq(
+    content_text(Some([{ "type": "text", "text": "a" }, { "type": "image" }])),
+    "a\n[image]",
+  )
+}

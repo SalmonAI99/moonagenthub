@@ -1,0 +1,353 @@
+----
+import {
+  "moonbitlang/core/async",
+  "moonbitlang/core/async/http",
+  "moonbitlang/core/async/fs",
+  "moonbitlang/core/async/process",
+  "moonbitlang/core/async/socket",
+  "moonbitlang/core/env",
+  "moonbitlang/core/encoding/utf8",
+  "moonbitlang/core/json",
+}
+----
+
+///|
+/// SWE-AGI evaluation server for one task, run as a MoonHarbor task service.
+///
+/// It speaks the upstream protocol (`GET /health`, `POST /test`, with SSE when
+/// asked), so upstream `swe-agi-submit` works unchanged. Each submission is
+/// graded by the task's own launcher and verifier, the same code that grades
+/// the final workspace, against a fresh copy of the full suite. Nothing an
+/// agent submits carries over to the next submission.
+///
+/// Mounts: the agent's workspace read-only at /work, the task's `verify.sh`
+/// and `verifier/` under /opt/task.
+let task_dir = "/opt/task"
+
+///|
+/// Upstream also returns at most five failures.
+let max_failures = 5
+
+///|
+struct Grade {
+  code : Int32
+  total : Int32
+  passed : Int32
+  failed : Int32
+  failures : Array[String]
+  output : String
+}
+
+///|
+fn grade_json(g : Grade) -> Json {
+  {
+    "total": Json::number(g.total.to_double()),
+    "passed": Json::number(g.passed.to_double()),
+    "failed": Json::number(g.failed.to_double()),
+  }
+}
+
+///|
+fn int_field(json : Json, key : String) -> Int32? {
+  guard json is Object(o) && o.get(key) is Some(Number(n, ..)) else {
+    return None
+  }
+  Some(n.to_int())
+}
+
+///|
+fn number(text : StringView) -> Int32 raise {
+  @json.from_json(@json.parse(text.to_owned()))
+}
+
+///|
+/// Counts from the verifier's `moon test` summary or `try.py` summary line.
+fn summary_counts(output : String) -> (Int32, Int32, Int32)? {
+  let mut found = None
+  for line in output.split("\n") {
+    let line = line.trim()
+    if line.strip_prefix("Total tests: ") is Some(counts) &&
+      counts.strip_suffix(".") is Some(values) &&
+      values.split(", ").collect() is [n, p, f] &&
+      p.strip_prefix("passed: ") is Some(passed) &&
+      f.strip_prefix("failed: ") is Some(failed) {
+      let total = number(n) catch { _ => continue }
+      let ok = number(passed) catch { _ => continue }
+      let bad = number(failed) catch { _ => continue }
+      found = Some((total, ok, bad))
+    } else if line.has_prefix("{") {
+      let event = @json.parse(line.to_owned()) catch { _ => continue }
+      if event is { "summary": true, .. } &&
+        int_field(event, "total") is Some(total) &&
+        int_field(event, "passed") is Some(ok) {
+        found = Some((total, ok, total - ok))
+      }
+    }
+  }
+  found
+}
+
+///|
+/// The verifier already withholds private test messages from its report.
+fn failure_text(case : Json) -> String? {
+  guard case
+    is {
+      "suite": String(suite),
+      "name": String(name),
+      "status": "failed",
+      "message": String(message),
+      ..
+    } else {
+    return None
+  }
+  let detail = if message.is_empty() && suite.contains("_priv_test") {
+    "(private test: details withheld)"
+  } else {
+    message
+  }
+  Some("\{suite}: \{name}\n\{detail}")
+}
+
+///|
+/// Grade the current workspace once, exactly as the final verifier does.
+async fn grade(timeout : Int32) -> Grade {
+  let dir = @fs.tmpdir(prefix="mh-submit-")
+  defer (@fs.remove(dir, recursive=true) catch { _ => () })
+  let report = dir + "/tests.json"
+  let log = dir + "/output.log"
+  let code = @async.with_timeout_opt(timeout * 1000, () => {
+    @process.run(
+      "sh",
+      ["-eu", task_dir + "/verify.sh"],
+      extra_env={
+        "MOONHARBOR_VERIFIER": task_dir + "/verifier",
+        "MOONHARBOR_REPORT": report,
+        // verify.sh extracts the suite with mktemp; keep it in this request.
+        "TMPDIR": dir,
+      },
+      stdout=ToFile(log),
+      stderr=DuplicateStdout,
+      accepted_exit_code=_ => true,
+    ).exit_code
+  })
+  let output = if @fs.exists(log) {
+    @utf8.decode_lossy(
+      @process.run("tail", ["-c", "8192", log], stdout=Collect).stdout_binary(),
+    )
+    .trim()
+    .to_owned()
+  } else {
+    ""
+  }
+  guard code is Some(code) else {
+    return {
+      code: 2,
+      total: 0,
+      passed: 0,
+      failed: 0,
+      failures: [],
+      output: "Evaluation timed out after \{timeout} seconds\n" + output,
+    }
+  }
+  let failures = []
+  let mut counts = summary_counts(output)
+  if @fs.exists(report) {
+    let parsed = @json.parse(@fs.read_text(report)) catch { _ => Json::null() }
+    if parsed is { "tests": Array(cases), .. } {
+      let mut bad = 0
+      for case in cases {
+        if failure_text(case) is Some(text) {
+          bad += 1
+          if failures.length() < max_failures {
+            failures.push(text)
+          }
+        }
+      }
+      counts = Some((cases.length(), cases.length() - bad, bad))
+    }
+  }
+  let (total, passed, failed) = counts.unwrap_or((0, 0, 0))
+  { code, total, passed, failed, failures, output, }
+}
+
+///|
+fn sse(event : String, data : Json) -> Bytes {
+  @utf8.encode("event: \{event}\ndata: \{data.stringify()}\n\n")
+}
+
+///|
+fn text_bytes(s : String) -> Bytes {
+  @utf8.encode(s)
+}
+
+///|
+async fn respond_json(
+  conn : @http.ServerConnection,
+  code : Int32,
+  body : Json,
+) -> Unit {
+  conn.send_response(code, if code == 200 { "OK" } else { "Error" }, extra_headers={
+    "Content-Type": "application/json",
+  })
+  conn.write(text_bytes(body.stringify()))
+}
+
+///|
+/// One submission at a time, as upstream. Holds the active request id.
+let active : Ref[String?] = Ref(None)
+
+///|
+async fn handle_test(
+  req : @http.RequestHeader,
+  conn : @http.ServerConnection,
+  spec : String,
+  timeout : Int32,
+) -> Unit {
+  let stream = req.headers
+    .get("Accept")
+    .unwrap_or("")
+    .contains("text/event-stream")
+  let body = @json.parse(@utf8.decode_lossy(conn.read_all())) catch {
+    _ => Json::null()
+  }
+  let project = match body {
+    { "project_name": String(p), .. } => p
+    _ => spec
+  }
+  let request_id = match body {
+    { "request_id": String(r), .. } if !r.is_empty() => r
+    _ => "mh-\{@env.now()}"
+  }
+  let reject = fn(message : String) -> Json {
+    {
+      "phase": "request",
+      "message": message,
+      "active_request_id": active.val.map(Json::string).unwrap_or(Json::null()),
+      "active_project_name": spec,
+    }
+  }
+  let conflict = if project != spec {
+    Some((404, "This server evaluates project '\{spec}', not '\{project}'."))
+  } else if active.val is Some(id) {
+    Some(
+      (
+        409,
+        "A test for project '\{spec}' is already running (request_id: \{id}). Wait for it to finish.",
+      ),
+    )
+  } else {
+    None
+  }
+  if conflict is Some((code, message)) {
+    if stream {
+      conn.send_response(200, "OK", extra_headers={
+        "Content-Type": "text/event-stream",
+      })
+      conn.write(sse("error", reject(message)))
+      conn.write(sse("done", { "success": false }))
+    } else {
+      let error = reject(message)
+      if error is Object(o) {
+        o["error"] = Json::string(message)
+      }
+      respond_json(conn, code, error)
+    }
+    return
+  }
+  active.val = Some(request_id)
+  defer {
+    active.val = None
+  }
+  println("submission \{request_id}")
+  if !stream {
+    let g = grade(timeout)
+    respond_json(conn, if g.code == 2 { 500 } else { 200 }, {
+      "status": match g.code {
+        0 => "pass"
+        1 => "fail"
+        _ => "error"
+      },
+      "project_name": spec,
+      "request_id": request_id,
+      "summary": grade_json(g),
+      "failures": Json::array(g.failures.map(Json::string)),
+      "output": if g.code == 2 {
+        g.output
+      } else {
+        ""
+      },
+    })
+    return
+  }
+  conn.send_response(200, "OK", extra_headers={
+    "Content-Type": "text/event-stream",
+    "Cache-Control": "no-cache",
+  })
+  conn.write(sse("request_id", { "request_id": request_id }))
+  conn.write(sse("phase", { "phase": "test", "status": "start" }))
+  conn.flush_partial_data()
+  let mut result = None
+  @async.with_task_group(group => {
+    // Keep the client's read timeout from firing during long runs.
+    group.spawn_bg(no_wait=true, () => {
+      for ;; {
+        @async.sleep(15000)
+        conn.write(text_bytes(": keep-alive\n\n"))
+        conn.flush_partial_data()
+      }
+    })
+    result = Some(grade(timeout))
+  })
+  guard result is Some(g) else { return }
+  if g.total > 0 {
+    conn.write(sse("summary", grade_json(g)))
+  }
+  for failure in g.failures {
+    conn.write(sse("error_detail", { "message": failure }))
+  }
+  if g.code == 2 {
+    conn.write(sse("error", { "phase": "test", "message": g.output }))
+  }
+  conn.write(
+    sse("phase", {
+      "phase": "test",
+      "status": if g.code == 0 {
+        "pass"
+      } else {
+        "fail"
+      },
+    }),
+  )
+  conn.write(sse("done", { "success": g.code == 0 }))
+}
+
+///|
+async fn main {
+  let spec = @env.get_env_var("SWE_AGI_SPEC").unwrap_or("")
+  guard !spec.is_empty() else { fail("SWE_AGI_SPEC is not set") }
+  let timeout = number(
+    @env.get_env_var("SWE_AGI_TEST_TIMEOUT").unwrap_or("1800"),
+  ) catch {
+    _ => 1800
+  }
+  let server = @http.Server(@socket.Addr::parse("0.0.0.0:8080"))
+  defer server.close()
+  // Health checks look for this file: the script is compiled and listening.
+  @fs.write_text("/tmp/ready", "ready")
+  println("SWE-AGI evaluation server for \{spec} on :8080")
+  server.run_forever(
+    (req, conn) => {
+      match (req.meth, req.path) {
+        (Get, "/health") =>
+          respond_json(conn, 200, { "status": "ok", "project": spec })
+        (Post, "/test") => handle_test(req, conn, spec, timeout)
+        (Post, "/cancel") =>
+          respond_json(conn, 501, {
+            "error": "cancel is not supported; submissions run to completion",
+          })
+        _ => respond_json(conn, 404, { "error": "Not found" })
+      }
+    },
+    allow_failure=true,
+  )
+}

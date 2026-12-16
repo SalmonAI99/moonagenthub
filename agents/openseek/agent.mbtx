@@ -1,0 +1,344 @@
+----
+import {
+  "moonbitlang/core/async",
+  "moonbitlang/core/async/fs",
+  "moonbitlang/core/async/process",
+  "moonbitlang/core/env",
+  "moonbitlang/core/json",
+}
+----
+
+///|
+/// OpenSeek expects a complete Chat Completions URL, not a provider name.
+fn endpoint(base : String) -> String raise {
+  let url = base.strip_suffix("/").unwrap_or(base[:]).to_owned()
+  guard (url.has_prefix("https://") || url.has_prefix("http://")) &&
+    url.split("://").collect() is [_, host] &&
+    !host.trim().is_empty() &&
+    !host.has_prefix("/") else {
+    fail("set OPENAI_BASE_URL and pass --agent-env OPENAI_BASE_URL")
+  }
+  if url.has_suffix("/chat/completions") {
+    return url
+  }
+  if url.has_suffix("/v1") {
+    return url + "/chat/completions"
+  }
+  url + "/v1/chat/completions"
+}
+
+///|
+/// The session log and result live outside /work, so they are not graded or saved.
+let session_root = "/tmp/openseek"
+
+///|
+let result_file = "/tmp/openseek-result.json"
+
+///|
+/// Long tool inputs and outputs are cut to keep the trajectory small.
+let max_chars = 20000
+
+///|
+/// A call's arguments as a JSON object, long strings clipped, for the ATIF
+/// trajectory. Arguments that are not an object are kept under `raw`.
+fn arguments_of(arguments : String) -> Json {
+  let args = @json.parse(arguments) catch {
+    _ => return { "raw": Json::string(clip(arguments)) }
+  }
+  guard args is Object(fields) else { return { "raw": args } }
+  Json::object(
+    Map::from_array(
+      fields
+      .to_array()
+      .map(kv => match kv.1 {
+        String(s) => (kv.0, Json::string(clip(s)))
+        v => (kv.0, v)
+      }),
+    ),
+  )
+}
+
+///|
+fn clip(text : String) -> String {
+  if text.length() <= max_chars {
+    return text
+  }
+  let kept = String::from_array(text.iter().take(max_chars).collect())
+  kept + "\n… (\{text.length() - max_chars} more characters)"
+}
+
+///|
+fn text(json : Json?) -> String {
+  match json {
+    Some(String(s)) => s
+    _ => ""
+  }
+}
+
+///|
+/// One MoonHarbor trajectory record per line on stdout, stamped with the
+/// session's own time so the hub can show when each step happened.
+fn emit(time_ms : Json?, event : Json) -> Unit {
+  let record : Json = match time_ms {
+    Some(t) => { "time_ms": t, "event": event }
+    None => { "time_ms": @env.now().to_double(), "event": event }
+  }
+  println(record.stringify())
+}
+
+///|
+/// What a tool was asked to do: its description, and the script or arguments.
+fn describe_call(arguments : String) -> (String, String) {
+  let args = @json.parse(arguments) catch { _ => return ("", clip(arguments)) }
+  guard args is Object(fields) else { return ("", clip(arguments)) }
+  let description = text(fields.get("description"))
+  let input = match (fields.get("source"), fields.get("filename")) {
+    (Some(String(source)), _) => source
+    (_, Some(String(file))) =>
+      match fields.get("args") {
+        Some(Array(_) as a) => file + " " + a.stringify()
+        _ => file
+      }
+    _ => {
+      let rest = Map::from_array(
+        fields.to_array().filter(kv => kv.0 != "description"),
+      )
+      Json::object(rest).stringify()
+    }
+  }
+  (description, clip(input))
+}
+
+///|
+/// Turns OpenSeek session items into MoonHarbor events: `step` for each model
+/// reply (counted as an agent step), `tool` for each tool call and its result.
+struct Converter {
+  calls : Map[String, (String, String)]
+  mut users : Int
+  mut steps : Int
+  mut done : Int
+}
+
+///|
+fn Converter::item(self : Converter, line : String) -> Unit {
+  let record = @json.parse(line) catch { _ => return }
+  guard record is { "item": { "kind": String(kind), "payload": payload, .. }, .. } else {
+    return
+  }
+  let at = match record {
+    { "ts": Number(_, ..) as t, .. } => Some(t)
+    _ => None
+  }
+  match (kind, payload) {
+    ("user", _) => {
+      self.users += 1
+      // The first message is the task instruction, already in the trajectory.
+      if self.users > 1 {
+        emit(at, { "type": "user", "content": clip(text(payload.get_field("content"))) })
+      }
+    }
+    ("assistant", Object(p)) => {
+      self.steps += 1
+      if p.get("tool_calls") is Some(Array(calls)) {
+        for call in calls {
+          if call is { "id": String(id), "name": String(name), .. } {
+            let arguments = match call {
+              { "arguments": String(a), .. } => a
+              { "arguments": a, .. } => a.stringify()
+              _ => ""
+            }
+            self.calls[id] = (name, arguments)
+          }
+        }
+      }
+      emit(at, {
+        "type": "step",
+        "index": self.steps,
+        "response": text(p.get("content")),
+        "reasoning": clip(text(p.get("reasoning_content"))),
+        "usage": p.get("usage").unwrap_or(Json::null()),
+      })
+    }
+    ("tool_result", Object(p)) => {
+      let id = text(p.get("tool_call_id"))
+      let (name, arguments) = self.calls
+        .get(id)
+        .unwrap_or((text(p.get("tool_name")), ""))
+      let (description, input) = describe_call(arguments)
+      emit(at, {
+        "type": "tool",
+        "id": id,
+        "name": name,
+        "description": description,
+        "input": input,
+        "arguments": arguments_of(arguments),
+        "output": clip(text(p.get("content"))),
+        "error": p.get("is_error") is Some(True),
+      })
+    }
+    ("terminal", Object(p)) => {
+      let status = text(p.get("kind"))
+      emit(at, {
+        "type": "terminal",
+        "status": status,
+        "message": clip(text(p.get("message"))),
+      })
+      if status == "max_steps_exhausted" {
+        emit(at, { "type": "step_limit" })
+      }
+    }
+    _ => emit(at, { "type": "openseek", "kind": kind })
+  }
+}
+
+///|
+fn Json::get_field(self : Json, key : String) -> Json? {
+  match self {
+    Object(m) => m.get(key)
+    _ => None
+  }
+}
+
+///|
+async fn session_log() -> String? {
+  let sessions = session_root + "/sessions"
+  let dirs = @fs.readdir(sessions, sort=true) catch { _ => return None }
+  for dir in dirs {
+    let files = @fs.readdir(sessions + "/" + dir, sort=true) catch {
+      _ => continue
+    }
+    for file in files {
+      if file.has_prefix("openseek_session-") && file.has_suffix(".jsonl") {
+        return Some(sessions + "/" + dir + "/" + file)
+      }
+    }
+  }
+  None
+}
+
+///|
+/// Emit complete session lines not yet seen.
+async fn Converter::catch_up(self : Converter) -> Unit {
+  guard session_log() is Some(path) else { return }
+  let content = @fs.read_text(path) catch { _ => return }
+  let lines = content.split("\n").map(l => l.to_owned()).collect()
+  // The last piece is empty or a line still being written.
+  let complete = lines.length() - 1
+  for i in self.done..<complete {
+    if !lines[i].is_empty() {
+      self.item(lines[i])
+    }
+  }
+  if complete > self.done {
+    self.done = complete
+  }
+}
+
+///|
+async fn main {
+  let model = @env.get_env_var("MOONHARBOR_MODEL").unwrap_or("")
+  guard !model.trim().is_empty() else { fail("OpenSeek requires --model") }
+  let url = endpoint(@env.get_env_var("OPENAI_BASE_URL").unwrap_or(""))
+  guard @env.get_env_var("MOONHARBOR_INSTRUCTION") is Some(path) else {
+    fail("missing trial instruction path")
+  }
+  let vars = { "OPENSEEK_API_URL": url, "OPENSEEK_MODEL": model }
+  guard @env.get_env_var("OPENAI_API_KEY") is Some(key) && !key.is_empty() else {
+    fail("OpenSeek requires OPENAI_API_KEY; pass --agent-env OPENAI_API_KEY")
+  }
+  vars["OPENSEEK_API_KEY"] = key
+  if @env.get_env_var("MOONHARBOR_STEPS") is Some(steps) {
+    vars["OPENSEEK_MAX_STEPS"] = steps
+  }
+  let policy = if @env.get_env_var("MOONHARBOR_INFERENCE_ONLY") == Some("1") {
+    "Implement from the supplied specification and workspace. Use only the standard library and task-supplied dependencies. Do not search for or download community modules or reference implementations; external network access is disabled.\n\n"
+  } else {
+    ""
+  }
+  let task = policy + @fs.read_text(path)
+  let converter = { calls: {}, users: 0, steps: 0, done: 0 }
+  let code = Ref(1)
+  let running = Ref(true)
+  @async.with_task_group(group => {
+    // stdout repeats the final answer, which the session already holds;
+    // stderr (one progress line per action) stays in agent.stderr.
+    let child = @process.spawn(
+      group,
+      "moonrun",
+      [
+        "/opt/openseek.wasm", "run", "--dir", "/work", "--session-root", session_root,
+        "--session", "moonharbor", "--result-file", result_file, "--", task,
+      ],
+      extra_env=vars,
+      stdout=Discard,
+      accepted_exit_code=_ => true,
+    )
+    group.spawn_bg(() => {
+      code.val = child.wait()
+      running.val = false
+    })
+    // Stream the session while the agent works, so a timeout keeps the steps so far.
+    while running.val {
+      @async.sleep(1000)
+      converter.catch_up()
+    }
+  })
+  converter.catch_up()
+  let outcome = @fs.read_text(result_file) catch { _ => "" }
+  let parsed = try Some(@json.parse(outcome)) catch { _ => None }
+  if parsed is Some(Object(r)) {
+    emit(None, {
+      "type": "result",
+      "status": r.get("status").unwrap_or(Json::null()),
+      "reason": r.get("reason").unwrap_or(Json::null()),
+      "steps": r.get("steps").unwrap_or(Json::null()),
+      "usage": r.get("usage").unwrap_or(Json::null()),
+    })
+  }
+  @env.exit(code.val)
+}
+
+///|
+test "OpenSeek receives a full endpoint without duplicate path segments" {
+  assert_eq(
+    endpoint("https://example.invalid/"),
+    "https://example.invalid/v1/chat/completions",
+  )
+  assert_eq(
+    endpoint("http://localhost:8000/api/v1/"),
+    "http://localhost:8000/api/v1/chat/completions",
+  )
+  let full = "https://example.invalid/custom/chat/completions"
+  assert_eq(endpoint(full), full)
+}
+
+///|
+test "describe_call keeps the description apart from the script" {
+  assert_eq(
+    describe_call(
+      "{\"description\":\"List files\",\"source\":\"fn main { println(1) }\"}",
+    ),
+    ("List files", "fn main { println(1) }"),
+  )
+  assert_eq(
+    describe_call(
+      "{\"description\":\"Read\",\"filename\":\"@builtin/read.mbtx\",\"args\":[\"moon.mod\"]}",
+    ),
+    ("Read", "@builtin/read.mbtx [\"moon.mod\"]"),
+  )
+  assert_eq(describe_call("{\"path\":\"a.mbt\"}"), ("", "{\"path\":\"a.mbt\"}"))
+}
+
+///|
+test "session items become steps and tool calls" {
+  let c = { calls: {}, users: 0, steps: 0, done: 0 }
+  // emit prints; here we only check the bookkeeping the runner relies on.
+  c.item("{\"sequence\":1,\"ts\":1,\"item\":{\"kind\":\"user\",\"payload\":{\"content\":\"task\"}}}")
+  c.item(
+    "{\"sequence\":2,\"ts\":2,\"item\":{\"kind\":\"assistant\",\"payload\":{\"content\":\"Looking\",\"tool_calls\":[{\"id\":\"c1\",\"name\":\"mbtx\",\"arguments\":\"{\\\"description\\\":\\\"List\\\",\\\"source\\\":\\\"fn main {}\\\"}\"}]}}}",
+  )
+  c.item("not json")
+  assert_eq(c.users, 1)
+  assert_eq(c.steps, 1)
+  assert_eq(c.calls.get("c1"), Some(("mbtx", "{\"description\":\"List\",\"source\":\"fn main {}\"}")))
+}

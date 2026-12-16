@@ -1,0 +1,230 @@
+----
+import {
+  "moonbitlang/core/async",
+  "moonbitlang/core/async/http",
+  "moonbitlang/core/async/socket",
+  "moonbitlang/core/async/process",
+  "moonbitlang/core/encoding/utf8",
+  "moonbitlang/core/async/fs",
+  "moonbitlang/core/json",
+  "moonbitlang/core/env",
+}
+----
+
+///|
+/// Docker Desktop: only the relay can reach the host-side streaming stub.
+async fn main {
+  let only = @env.args()[1:].to_owned()
+  for agent in ["openseek", "agents/mini-swe", "codex", "claude-code", "pi"] {
+    if only.is_empty() || only.contains(agent) {
+      check_agent(agent)
+    }
+  }
+}
+
+///|
+/// A streamed final answer in the API the request path names.
+fn answer(path : String) -> String {
+  match path {
+    "/v1/responses" => {
+      let item : Json = {
+        "type": "message",
+        "id": "msg_1",
+        "role": "assistant",
+        "status": "completed",
+        "content": [{ "type": "output_text", "text": "TEST_ANSWER", "annotations": [] }],
+      }
+      let created : Json = {
+        "type": "response.created",
+        "response": { "id": "resp_1", "status": "in_progress", "output": [] },
+      }
+      let done : Json = { "type": "response.output_item.done", "output_index": 0, "item": item }
+      let completed : Json = {
+        "type": "response.completed",
+        "response": {
+          "id": "resp_1",
+          "status": "completed",
+          "output": [item],
+          "usage": { "input_tokens": 10, "output_tokens": 2, "total_tokens": 12 },
+        },
+      }
+      [created, done, completed]
+      .map(e => "event: \{e.get_type()}\ndata: \{e.stringify()}\n\n")
+      .join("")
+    }
+    "/v1/messages" => {
+      let events : Array[Json] = [
+        {
+          "type": "message_start",
+          "message": {
+            "id": "msg_1",
+            "type": "message",
+            "role": "assistant",
+            "model": "custom-model",
+            "content": [],
+            "usage": { "input_tokens": 10, "output_tokens": 1 },
+          },
+        },
+        {
+          "type": "content_block_start",
+          "index": 0,
+          "content_block": { "type": "text", "text": "" },
+        },
+        {
+          "type": "content_block_delta",
+          "index": 0,
+          "delta": { "type": "text_delta", "text": "TEST_ANSWER" },
+        },
+        { "type": "content_block_stop", "index": 0 },
+        {
+          "type": "message_delta",
+          "delta": { "stop_reason": "end_turn" },
+          "usage": { "output_tokens": 2 },
+        },
+        { "type": "message_stop" },
+      ]
+      events
+      .map(e => "event: \{e.get_type()}\ndata: \{e.stringify()}\n\n")
+      .join("")
+    }
+    _ => {
+      let chat =
+        #|data: {"choices":[{"index":0,"delta":{"role":"assistant","content":"TEST_ANSWER"},"finish_reason":null}]}
+      #|
+        #|data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}
+        #|
+        #|data: [DONE]
+        #|
+        #|
+      chat
+    }
+  }
+}
+
+///|
+fn Json::get_type(self : Json) -> String {
+  match self {
+    { "type": String(t), .. } => t
+    _ => ""
+  }
+}
+
+///|
+async fn check_agent(agent : String) -> Unit {
+  let root = @fs.tmpdir(prefix="mh-isolation-")
+  defer @fs.remove(root, recursive=true)
+  let server = @http.Server(@socket.Addr::parse("127.0.0.1:0"))
+  defer server.close()
+  let mut seen = false
+  @async.with_timeout(420000, () => {
+    @async.with_task_group(group => {
+      group.spawn(no_wait=true, () => {
+        server.run_forever(
+          (req, conn) => {
+            let body = @json.parse(@utf8.decode(conn.read_all()))
+            let path = match req.path.find("?") {
+              Some(i) => req.path[:i].to_owned()
+              None => req.path
+            }
+            let authorized = if path == "/v1/messages" {
+              req.headers.get("x-api-key") == Some("anthropic-stub-key")
+            } else {
+              req.headers.get("Authorization") == Some("Bearer stub-key")
+            }
+            guard ["/v1/chat/completions", "/v1/responses", "/v1/messages"].contains(
+                path,
+              ) &&
+              authorized &&
+              body is { "model": "custom-model", .. } else {
+              fail("unexpected relay request")
+            }
+            let job = root + "/" + @fs.readdir(root)[0]
+            let id = @fs.readdir(job + "/trials")[0]
+            let checks =
+              #|set -eu
+              #|test "$OPENAI_API_KEY" = relay-local
+              #|test "$ANTHROPIC_API_KEY" = relay-local
+              #|test ! -d /opt/moon/registry/cache
+              #|awk 'NR > 1 && $2 == "00000000" { exit 1 }' /proc/net/route
+              #|python3 -c 'import socket, errno; assert socket.socket().connect_ex(("192.0.2.1",443)) == errno.ENETUNREACH'
+              #|test "$(curl -s -o /dev/null -w '%{http_code}' -d '{"model":"other","messages":[]}' http://inference:8080/v1/chat/completions)" = 400
+              #|test "$(curl -s -o /dev/null -w '%{http_code}' http://inference:8080/modules)" = 403
+              #|test "$(curl -s -o /dev/null -w '%{http_code}' -d '{"model":"custom-model","input":"x","tools":[{"type":"web_search"}]}' http://inference:8080/v1/responses)" = 400
+              #|test "$(curl -s -o /dev/null -w '%{http_code}' -d '{"model":"custom-model","messages":[],"tools":[{"type":"web_search_20250305","name":"web_search"}]}' http://inference:8080/v1/messages)" = 400
+            @process.run("docker", ["exec", id + "-agent", "sh", "-c", checks])
+            |> ignore
+            if agent == "agents/mini-swe" {
+              let reply = if seen {
+                "DONE"
+              } else {
+                "```sh\nprintf 'fn main {}\\ntest { assert_true(true) }\\n' >/tmp/test.mbtx && moon test /tmp/test.mbtx && echo 'Hello, MoonBit!' > greeting.txt\n```"
+              }
+              seen = true
+              let data : Json = {
+                "choices": [{ "message": { "content": reply } }],
+              }
+              conn.send_response(200, "OK", extra_headers={
+                "Content-Type": "application/json",
+              })
+              conn.write(@utf8.encode(data.stringify()))
+              return
+            }
+            seen = true
+            conn.send_response(200, "OK", extra_headers={
+              "Content-Type": "text/event-stream",
+            })
+            conn.write(@utf8.encode(answer(path)))
+          },
+          allow_failure=true,
+        )
+      })
+      |> ignore
+      let result = @process.run(
+        "./moonharbor",
+        [
+          "run", "-a", agent, "-d", "examples/tasks/greeting", "-m", "custom-model",
+          "--agent-network", "inference-only", "--agent-env", "OPENAI_API_KEY", "--agent-env",
+          "OPENAI_BASE_URL", "--agent-env", "ANTHROPIC_API_KEY", "--agent-env", "ANTHROPIC_BASE_URL",
+          "--agent-env", "OPENSEEK_RETRY_ATTEMPTS",
+        ],
+        extra_env={
+          "MOONHARBOR_JOBS": root,
+          "OPENAI_API_KEY": "stub-key",
+          "OPENAI_BASE_URL": "http://host.docker.internal:\{server.local_addr().port}/v1",
+          "ANTHROPIC_API_KEY": "anthropic-stub-key",
+          "ANTHROPIC_BASE_URL": "http://host.docker.internal:\{server.local_addr().port}",
+          "OPENSEEK_RETRY_ATTEMPTS": "1",
+        },
+        accepted_exit_code=_ => true,
+      )
+      let trials = root + "/" + @fs.readdir(root)[0] + "/trials"
+      let id = @fs.readdir(trials)[0]
+      let dir = trials + "/" + id
+      if result.exit_code != 0 {
+        fail(@fs.read_text(dir + "/agent.stderr"))
+      }
+      assert_true(seen)
+      if agent == "agents/mini-swe" {
+        assert_true(
+          @json.parse(@fs.read_text(dir + "/result.json"))
+          is {
+            "image": String(img),
+            "outcome": { "score": { "passed": true, .. }, .. },
+            ..
+          } &&
+          !img.is_empty(),
+        )
+      } else {
+        assert_true(
+          @fs.read_text(dir + "/agent.stdout").contains("TEST_ANSWER"),
+        )
+      }
+      let leftovers = @process.run(
+        "docker",
+        ["network", "ls", "-q", "--filter", "label=moonharbor.trial=" + id],
+        stdout=Collect,
+      )
+      assert_eq(leftovers.stdout_text(), "")
+    })
+  })
+}

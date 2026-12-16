@@ -1,0 +1,520 @@
+----
+import {
+  "moonbitlang/core/async",
+  "moonbitlang/core/async/fs",
+  "moonbitlang/core/async/process",
+  "moonbitlang/core/encoding/utf8",
+  "moonbitlang/core/env",
+  "moonbitlang/core/json",
+}
+----
+
+///|
+/// Pi's settings live in the agent home, outside /work.
+let pi_dir = "/home/agent/.pi/agent"
+
+///|
+/// Long tool inputs and outputs are cut to keep the trajectory small.
+let max_chars = 20000
+
+///|
+fn clip(text : String) -> String {
+  if text.length() <= max_chars {
+    return text
+  }
+  let kept = String::from_array(text.iter().take(max_chars).collect())
+  kept + "\n… (\{text.length() - max_chars} more characters)"
+}
+
+///|
+fn text(json : Json?) -> String {
+  match json {
+    Some(String(s)) => s
+    Some(Null) | None => ""
+    Some(other) => other.stringify()
+  }
+}
+
+///|
+fn number(json : Json?) -> Double {
+  match json {
+    Some(Number(n, ..)) => n
+    _ => 0.0
+  }
+}
+
+///|
+fn Json::get_field(self : Json, key : String) -> Json? {
+  match self {
+    Object(m) => m.get(key)
+    _ => None
+  }
+}
+
+///|
+fn env(name : String) -> String? {
+  match @env.get_env_var(name) {
+    Some(v) if !v.is_empty() => Some(v)
+    _ => None
+  }
+}
+
+///|
+/// One MoonHarbor trajectory record per line on stdout, stamped on arrival.
+fn emit(event : Json) -> Unit {
+  let record : Json = { "time_ms": @env.now().to_double(), "event": event }
+  println(record.stringify())
+}
+
+///|
+fn trim_slash(url : String) -> String {
+  match url.strip_suffix("/") {
+    Some(s) => s.to_owned()
+    None => url
+  }
+}
+
+///|
+fn http_url(url : String) -> String raise {
+  guard url.has_prefix("https://") || url.has_prefix("http://") else {
+    fail("model endpoint must be an HTTP(S) URL: " + url)
+  }
+  url
+}
+
+///|
+/// A Pi provider for MoonHarbor's variables: `PI_API` if set, else Chat
+/// Completions with `OPENAI_BASE_URL`, else Anthropic Messages. `apiKey`
+/// names the variable Pi reads the key from.
+fn provider(
+  model : String,
+  api : String?,
+  openai : String?,
+  anthropic : String?,
+  openai_keyed : Bool,
+  anthropic_keyed : Bool,
+) -> Json raise {
+  let api = match api {
+    Some(a) => a
+    None if openai is Some(_) => "openai-completions"
+    None if anthropic is Some(_) || anthropic_keyed => "anthropic-messages"
+    None =>
+      fail(
+        "Pi needs OPENAI_BASE_URL, ANTHROPIC_BASE_URL or ANTHROPIC_API_KEY, or PI_PROVIDER for a built-in provider",
+      )
+  }
+  let (base, key) = match api {
+    "openai-completions" | "openai-responses" => {
+      let url = http_url(
+        trim_slash(openai.unwrap_or("https://api.openai.com/v1")),
+      )
+      let base = match url.strip_suffix("/chat/completions") {
+        Some(full) => full.to_owned()
+        None if url.has_suffix("/v1") => url
+        None => url + "/v1"
+      }
+      (base, if openai_keyed { "OPENAI_API_KEY" } else { "none" })
+    }
+    "anthropic-messages" => {
+      // The Anthropic client adds `/v1/messages` itself.
+      let url = http_url(
+        trim_slash(anthropic.unwrap_or("https://api.anthropic.com")),
+      )
+      (
+        url.strip_suffix("/v1").map(s => s.to_owned()).unwrap_or(url),
+        if anthropic_keyed {
+          "ANTHROPIC_API_KEY"
+        } else {
+          "none"
+        },
+      )
+    }
+    other =>
+      fail(
+        "PI_API must be openai-completions, openai-responses or anthropic-messages, not " +
+        other,
+      )
+  }
+  {
+    "providers": {
+      "moonharbor": {
+        "baseUrl": base,
+        "api": api,
+        "apiKey": key,
+        "models": [{ "id": model }],
+      },
+    },
+  }
+}
+
+///|
+/// OpenAI-style counts, as the ATIF exporter reads them. Pi reports cache
+/// reads and writes apart from `input`.
+fn usage_of(u : Json?) -> Json {
+  guard u is Some(Object(_) as u) else { return Json::null() }
+  let cached = number(u.get_field("cacheRead"))
+  {
+    "prompt_tokens": Json::number(
+      number(u.get_field("input")) + cached + number(u.get_field("cacheWrite")),
+    ),
+    "completion_tokens": Json::number(number(u.get_field("output"))),
+    "prompt_tokens_details": { "cached_tokens": Json::number(cached) },
+  }
+}
+
+///|
+/// Text of a tool result: its text blocks, with other blocks named.
+fn content_text(content : Json?) -> String {
+  match content {
+    Some(Array(blocks)) =>
+      blocks
+      .iter()
+      .map(b => match b {
+        { "type": "text", "text": String(t), .. } => t
+        { "type": kind, .. } => "[\{text(Some(kind))}]"
+        other => other.stringify()
+      })
+      .collect()
+      .join("\n")
+    other => text(other)
+  }
+}
+
+///|
+/// What a tool was asked to do: the command, path or arguments.
+fn describe_call(args : Json) -> String {
+  match args {
+    { "command": String(c), .. } => clip(c)
+    { "path": String(p), .. } if args is Object(f) && f.length() == 1 => p
+    _ => clip(args.stringify())
+  }
+}
+
+///|
+/// Tool arguments with long strings clipped, for the ATIF trajectory.
+fn arguments_of(args : Json) -> Json {
+  guard args is Object(fields) else { return { "raw": args } }
+  Json::object(
+    Map::from_array(
+      fields
+      .to_array()
+      .map(kv => match kv.1 {
+        String(s) => (kv.0, Json::string(clip(s)))
+        v => (kv.0, v)
+      }),
+    ),
+  )
+}
+
+///|
+/// Turns `pi --mode json` events into MoonHarbor events: each finished
+/// assistant message is a `step`, each finished tool execution a `tool`.
+struct Converter {
+  calls : Map[String, Json]
+  mut steps : Int
+  mut users : Int
+  mut input : Double
+  mut cached : Double
+  mut output : Double
+  /// The last reply's stop reason and error, if it failed.
+  mut stop : String
+  mut error : String
+}
+
+///|
+fn Converter::new() -> Converter {
+  {
+    calls: {},
+    steps: 0,
+    users: 0,
+    input: 0.0,
+    cached: 0.0,
+    output: 0.0,
+    stop: "",
+    error: "",
+  }
+}
+
+///|
+fn Converter::line(self : Converter, line : String) -> Unit {
+  let record = @json.parse(line) catch { _ => return }
+  match record {
+    { "type": "message_end", "message": { "role": "assistant", .. } as message, .. } => {
+      self.steps += 1
+      let response = []
+      let reasoning = []
+      if message.get_field("content") is Some(Array(blocks)) {
+        for block in blocks {
+          match block {
+            { "type": "text", "text": String(t), .. } => response.push(t)
+            { "type": "thinking", "thinking": String(t), .. } =>
+              reasoning.push(t)
+            _ => ()
+          }
+        }
+      }
+      let usage = message.get_field("usage")
+      if usage is Some(u) {
+        let cached = number(u.get_field("cacheRead"))
+        self.input += number(u.get_field("input")) +
+          cached +
+          number(u.get_field("cacheWrite"))
+        self.cached += cached
+        self.output += number(u.get_field("output"))
+      }
+      emit({
+        "type": "step",
+        "index": self.steps,
+        "response": response.join("\n\n"),
+        "reasoning": clip(reasoning.join("\n\n")),
+        "usage": usage_of(usage),
+      })
+      self.stop = text(message.get_field("stopReason"))
+      self.error = text(message.get_field("errorMessage"))
+      if self.stop == "error" || self.stop == "aborted" {
+        emit({
+          "type": "terminal",
+          "status": self.stop,
+          "message": clip(self.error),
+        })
+      }
+    }
+    { "type": "message_end", "message": { "role": "user", .. } as message, .. } => {
+      self.users += 1
+      // The first message is the task instruction, already in the trajectory.
+      if self.users > 1 {
+        emit({
+          "type": "user",
+          "content": clip(content_text(message.get_field("content"))),
+        })
+      }
+    }
+    { "type": "tool_execution_start", "toolCallId": String(id), .. } =>
+      self.calls[id] = record.get_field("args").unwrap_or(Json::object({}))
+    { "type": "tool_execution_end", "toolCallId": String(id), .. } => {
+      let args = self.calls.get(id).unwrap_or(Json::object({}))
+      emit({
+        "type": "tool",
+        "id": id,
+        "name": text(record.get_field("toolName")),
+        "input": describe_call(args),
+        "arguments": arguments_of(args),
+        "output": clip(
+          content_text(
+            record.get_field("result").bind(r => r.get_field("content")),
+          ),
+        ),
+        "error": record.get_field("isError") is Some(True),
+      })
+    }
+    {
+      "type": "auto_retry_start"
+      | "auto_retry_end"
+      | "compaction_start"
+      | "compaction_end" as kind,
+      ..
+    } =>
+      emit({
+        "type": "pi",
+        "kind": kind,
+        "message": clip(
+          text(
+            match record.get_field("errorMessage") {
+              Some(_) as m => m
+              None => record.get_field("finalError")
+            },
+          ),
+        ),
+      })
+    _ => ()
+  }
+}
+
+///|
+fn Converter::failed(self : Converter) -> Bool {
+  self.stop == "error" || self.stop == "aborted"
+}
+
+///|
+fn Converter::finish(self : Converter, code : Int) -> Unit {
+  let usage : Json = if self.steps > 0 {
+    {
+      "prompt_tokens": Json::number(self.input),
+      "completion_tokens": Json::number(self.output),
+      "prompt_tokens_details": { "cached_tokens": Json::number(self.cached) },
+    }
+  } else {
+    Json::null()
+  }
+  let (status, reason) = if self.failed() {
+    (self.stop, self.error)
+  } else if code != 0 {
+    ("failed", "exit \{code}")
+  } else {
+    ("completed", self.stop)
+  }
+  emit({
+    "type": "result",
+    "status": status,
+    "reason": reason,
+    "steps": self.steps,
+    "usage": usage,
+  })
+}
+
+///|
+async fn main {
+  let model = @env.get_env_var("MOONHARBOR_MODEL").unwrap_or("")
+  guard !model.trim().is_empty() else { fail("Pi requires --model") }
+  guard @env.get_env_var("MOONHARBOR_INSTRUCTION") is Some(path) else {
+    fail("missing trial instruction path")
+  }
+  // A built-in provider reads its usual key variable, such as OPENROUTER_API_KEY.
+  let name = match env("PI_PROVIDER") {
+    Some(p) => p
+    None => {
+      let config = provider(
+        model,
+        env("PI_API"),
+        env("OPENAI_BASE_URL"),
+        env("ANTHROPIC_BASE_URL"),
+        env("OPENAI_API_KEY") is Some(_),
+        env("ANTHROPIC_API_KEY") is Some(_),
+      )
+      @fs.mkdir(pi_dir, recursive=true) catch { _ => () }
+      @fs.write_text(pi_dir + "/models.json", config.stringify())
+      "moonharbor"
+    }
+  }
+  let offline = @env.get_env_var("MOONHARBOR_INFERENCE_ONLY") == Some("1")
+  let policy = if offline {
+    "Implement from the supplied specification and workspace. Use only the standard library and task-supplied dependencies. Do not search for or download community modules or reference implementations; external network access is disabled.\n\n"
+  } else {
+    ""
+  }
+  let task = policy + @fs.read_text(path)
+  // Pi reads a leading `-` as an option and `@` as a file to attach.
+  let task = if task.has_prefix("-") || task.has_prefix("@") {
+    "\n" + task
+  } else {
+    task
+  }
+  let converter = Converter::new()
+  let code = Ref(1)
+  @async.with_task_group(group => {
+    // Events stream as they happen, so a timeout keeps the steps so far.
+    let child = @process.spawn(
+      group,
+      "pi",
+      [
+        "-p", "--mode", "json", "--provider", name, "--model", model, "--no-session",
+        "--no-extensions", "--no-skills", "--no-prompt-templates", "--no-themes", task,
+      ],
+      extra_env={
+        "PI_CODING_AGENT_DIR": pi_dir,
+        "PI_OFFLINE": "1",
+        "PI_TELEMETRY": "0",
+        "SHELL": "/bin/bash",
+      },
+      stdin=Empty,
+      stdout=Collect,
+      cwd="/work",
+      accepted_exit_code=_ => true,
+    )
+    defer child.stdout.close()
+    while child.stdout.read_until(b"\n") is Some(line) {
+      converter.line(@utf8.decode_lossy(line))
+    }
+    code.val = child.wait()
+  })
+  converter.finish(code.val)
+  // A reply that ended in an API error is a harness error, not an answer.
+  @env.exit(if code.val == 0 && converter.failed() { 1 } else { code.val })
+}
+
+///|
+test "the provider follows the configured endpoint" {
+  let openai = provider(
+    "m",
+    None,
+    Some("http://inference:8080/v1"),
+    None,
+    true,
+    false,
+  )
+  assert_eq(
+    openai,
+    {
+      "providers": {
+        "moonharbor": {
+          "baseUrl": "http://inference:8080/v1",
+          "api": "openai-completions",
+          "apiKey": "OPENAI_API_KEY",
+          "models": [{ "id": "m" }],
+        },
+      },
+    },
+  )
+  let field = (config : Json, key : String) => match config {
+    { "providers": { "moonharbor": entry, .. }, .. } => text(entry.get_field(key))
+    _ => ""
+  }
+  let anthropic = provider(
+    "m",
+    None,
+    None,
+    Some("https://proxy/v1/"),
+    false,
+    true,
+  )
+  assert_eq(field(anthropic, "baseUrl"), "https://proxy")
+  assert_eq(field(anthropic, "api"), "anthropic-messages")
+  assert_eq(field(anthropic, "apiKey"), "ANTHROPIC_API_KEY")
+  let keyless = provider("m", None, Some("https://h"), None, false, false)
+  assert_eq(
+    field(provider("m", Some("openai-responses"), Some("https://h/v1/"), None, true, false), "baseUrl"),
+    "https://h/v1",
+  )
+  assert_eq(
+    field(provider("m", None, None, None, false, true), "baseUrl"),
+    "https://api.anthropic.com",
+  )
+  assert_eq(field(keyless, "baseUrl"), "https://h/v1")
+  assert_eq(field(keyless, "apiKey"), "none")
+  let refused = (api : String?, openai : String?) => try {
+    provider("m", api, openai, None, true, false) |> ignore
+    false
+  } catch {
+    _ => true
+  }
+  assert_true(refused(None, None))
+  assert_true(refused(Some("bogus"), Some("https://h")))
+}
+
+///|
+test "messages and tool executions become steps and tool calls" {
+  let c = Converter::new()
+  // emit prints; here we only check the bookkeeping the runner relies on.
+  c.line(
+    "{\"type\":\"message_end\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"task\"}]}}",
+  )
+  c.line(
+    "{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Writing.\"},{\"type\":\"toolCall\",\"id\":\"call_1\",\"name\":\"bash\",\"arguments\":{\"command\":\"ls\"}}],\"usage\":{\"input\":100,\"output\":10,\"cacheRead\":20,\"cacheWrite\":0},\"stopReason\":\"toolUse\"}}",
+  )
+  c.line(
+    "{\"type\":\"tool_execution_start\",\"toolCallId\":\"call_1\",\"toolName\":\"bash\",\"args\":{\"command\":\"ls\"}}",
+  )
+  assert_eq(c.calls.get("call_1"), Some({ "command": "ls" }))
+  c.line(
+    "{\"type\":\"tool_execution_end\",\"toolCallId\":\"call_1\",\"toolName\":\"bash\",\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"a.mbt\"}]},\"isError\":false}",
+  )
+  c.line(
+    "{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"content\":[],\"stopReason\":\"error\",\"errorMessage\":\"Connection error.\"}}",
+  )
+  assert_eq(c.users, 1)
+  assert_eq(c.steps, 2)
+  assert_eq(c.input, 120.0)
+  assert_eq(c.cached, 20.0)
+  assert_true(c.failed())
+  assert_eq(c.error, "Connection error.")
+}

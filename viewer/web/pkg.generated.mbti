@@ -2,15 +2,23 @@
 package "moonharbor/platform/viewer/web"
 
 import {
+  "moonharbor/platform/core/score",
   "moonharbor/platform/core/trial",
 }
 
 // Values
-pub fn render(String, Array[(@trial.Trial, String)]) -> String
+pub fn render(String, Array[Row]) -> String
+
+pub fn task_name(String) -> String
 
 // Errors
 
 // Types and methods
+pub(all) struct Row {
+  trial : @trial.Trial
+  log : String
+  cases : Array[@score.Case]
+}
 
 // Type aliases
 

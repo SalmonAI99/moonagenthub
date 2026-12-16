@@ -1,4 +1,6 @@
 import {
+  "moonbitlang/async/fs",
+  "moonbitlang/core/encoding/utf8",
   "moonharbor/platform/environment/docker",
   "moonharbor/platform/core/score",
 }

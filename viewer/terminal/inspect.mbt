@@ -214,6 +214,24 @@ fn timeline_line(record : Json, start : UInt64?) -> String {
         { "event": { "type": "step", "response": String(reply), .. } as e, .. } if stream ==
           "stdout" =>
           "MODEL  #" + text_field(e, "index") + "  " + reply.trim().to_owned()
+        {
+          "event": {
+            "type": "tool",
+            "name": String(name),
+            "output": String(output),
+            ..
+          } as e,
+          ..
+        } if stream == "stdout" => {
+          let label = text_field(e, "description")
+          let failed = if e is { "error": true, .. } { "  error" } else { "" }
+          let extra = if output.is_empty() {
+            ""
+          } else {
+            "\n" + output.trim_end().to_owned()
+          }
+          "TOOL   " + name + failed + "  " + label + extra
+        }
         String(s) => stream + "  " + s
         _ => stream + "  " + data.stringify()
       }
@@ -231,9 +249,17 @@ fn timeline_line(record : Json, start : UInt64?) -> String {
         "FAIL"
       }
       let detail = text_field(score, "detail")
+      let tests = match score {
+        {
+          "tests": { "passed": Number(p, ..), "failed": Number(f, ..), .. },
+          ..
+        } => "  tests=\{p.to_int()}/\{(p + f).to_int()}"
+        _ => ""
+      }
       status +
       "  reward=" +
       text_field(score, "reward") +
+      tests +
       (if detail.is_empty() { "" } else { "\n" + detail })
     }
     _ => event.stringify()

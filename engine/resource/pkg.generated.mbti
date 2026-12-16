@@ -2,7 +2,7 @@
 package "moonharbor/platform/engine/resource"
 
 // Values
-pub async fn limits(String, String, network? : Bool) -> Array[String]
+pub async fn limits(String, String, networks? : Array[String]) -> Array[String]
 
 // Errors
 

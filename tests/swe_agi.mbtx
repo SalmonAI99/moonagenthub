@@ -2,6 +2,7 @@
 import {
   "moonbitlang/core/async/fs",
   "moonbitlang/core/async/process",
+  "moonbitlang/core/json",
 }
 ----
 
@@ -14,6 +15,12 @@ async fn main {
   @fs.mkdir(suite + "/fixtures_priv_test", recursive=true)
   @fs.write_text(suite + "/fixtures_priv_test/case", "hidden")
   @fs.write_text(suite + "/TASK.md", "Implement answer()")
+  // Stand-in for upstream docker/submit.py: ask the task's evaluation server.
+  @fs.mkdir(root + "/docker")
+  @fs.write_text(
+    root + "/docker/submit.py",
+    "#!/bin/sh\ncurl -sS -X POST -H 'Content-Type: application/json' -d '{\"project_name\":\"tiny\"}' http://server:8080/test\n",
+  )
   let manifest : Json = {
     "name": "tiny",
     "version": "0.1.0",
@@ -47,34 +54,82 @@ async fn main {
   assert_true(@fs.exists(work + "/tiny_pub_test.mbt"))
   assert_true(@fs.exists(suite + "/moon.mod.json"))
   @fs.write_text(work + "/tiny_priv_test.mbt", "test { assert_true(true) }\n")
-  let uid = @process.run("id", ["-u"], stdout=Collect)
-    .stdout_text()
-    .trim()
-    .to_owned()
-  for pair in [(1, 1), (42, 0)] {
+  @fs.write_text(
+    work + "/moon.pkg",
+    "import {\n  \"tiny/internal/value\",\n}\n",
+  )
+  @fs.mkdir(work + "/internal/value", recursive=true)
+  @fs.write_text(work + "/internal/value/moon.pkg", "")
+  @fs.write_text(
+    work + "/answer.mbt",
+    "pub fn answer() -> Int { @value.get() }\n",
+  )
+  assert_eq(
+    @fs.read_text(task + "/verify.sh"),
+    @fs.read_text("datasets/swe_agi/verify.sh"),
+  )
+  assert_true(@fs.exists(task + "/verifier/verify.mbtx"))
+  assert_true(@fs.exists(task + "/verifier/suite.tar.gz"))
+  assert_true(@fs.read_text(task + "/task.toml").contains("compose.yaml"))
+  assert_true(@fs.exists(task + "/server/server.mbtx"))
+  // The agent cannot see grading assets, but can submit to the server.
+  @fs.write_text(
+    task + "/solution.sh",
+    "test ! -e /work/verifier && test -z \"${MOONHARBOR_VERIFIER:-}\"\n/moonharbor/tools/swe-agi-submit\n",
+  )
+  for pair in [(1, false), (42, true)] {
     let (answer, expected) = pair
     @fs.write_text(
-      work + "/answer.mbt",
-      "pub fn answer() -> Int { \{answer} }\n",
+      work + "/internal/value/value.mbt",
+      "pub fn get() -> Int { \{answer} }\n",
     )
-    let result = @process.run(
-      "docker",
-      [
-        "run",
-        "--rm",
-        "--network=none",
-        "-i",
-        "--user",
-        uid,
-        "-v",
-        work + ":/work",
-        "moonharbor-swe-agi:local",
-        "/bin/sh",
-        "-eu",
-      ],
-      stdin=FromFile(task + "/verify.sh"),
-      accepted_exit_code=_ => true,
-    )
-    assert_eq(result.exit_code, expected)
+    let jobs = root + "/jobs-\{answer}"
+    @process.run("./moonharbor", ["run", "-a", "oracle", "-d", task], extra_env={
+      "MOONHARBOR_JOBS": jobs,
+    })
+    |> ignore
+    let trials = jobs + "/" + @fs.readdir(jobs)[0] + "/trials"
+    let trial = trials + "/" + @fs.readdir(trials)[0]
+    assert_false(@fs.exists(trial + "/workspace/verifier"))
+    let result = @json.parse(@fs.read_text(trial + "/result.json"))
+    guard result
+      is {
+        "error": "",
+        "outcome": {
+          "score": { "passed": passed, "detail": String(detail), .. },
+          ..
+        },
+        ..
+      } else {
+      fail(result.stringify())
+    }
+    assert_true(detail.contains("Total tests: 2"))
+    // The server graded the same files the same way, private test included.
+    let reply = @json.parse(@fs.read_text(trial + "/agent.stdout"))
+    guard reply
+      is { "status": String(status), "summary": { "total": 2, .. }, .. } &&
+      status == (if expected { "pass" } else { "fail" }) else {
+      fail("unexpected server reply: " + reply.stringify())
+    }
+    assert_true(@fs.exists(trial + "/services.log"))
+    assert_eq(@json.from_json(passed), expected)
+    // Per-test report: one case per test, partial reward when one fails.
+    let ok = if expected { 2 } else { 1 }
+    guard result
+      is {
+        "outcome": {
+          "score": { "tests": { "total": 2, "passed": p, .. }, "reward": r, .. },
+          ..
+        },
+        ..
+      } &&
+      @json.from_json(p) == ok &&
+      @json.from_json(r) == ok.to_double() / 2.0 else {
+      fail("missing test counts: " + result.stringify())
+    }
+    guard @json.parse(@fs.read_text(trial + "/tests.json"))
+      is { "version": 1, "tests": [_, _], .. } else {
+      fail("missing tests.json")
+    }
   }
 }

@@ -21,11 +21,11 @@ pub async fn trial(
       {
         reason: "error",
         steps: 0,
-        score: { passed: false, reward: 0.0, detail: "", },
+        score: { passed: false, reward: 0.0, detail: "", tests: None, },
       }
     }
   }
-  let outcome = import_logs(dir, outcome)
+  let (outcome, output) = import_logs(dir, outcome)
   let result : @trial.Trial = {
     version: 1,
     id,
@@ -35,6 +35,20 @@ pub async fn trial(
     elapsed_ms: @env.now() - start,
     outcome,
     error,
+  }
+  write_atif(
+    dir,
+    {
+      id,
+      agent: agent.name,
+      model: cfg.model,
+      instruction: task.instruction,
+      reason: outcome.reason,
+      error,
+    },
+    output,
+  ) catch {
+    e => println("note: \{id}: trajectory.json not written: \{e}")
   }
   let json = ToJson::to_json(result)
   emit(dir, End(result~, model=cfg.model, task_image=task.image))
@@ -67,7 +81,32 @@ async fn execute(
       fail("workspace copy failed")
     }
   }
-  let args = @resource.limits(id, work)
+  if task.compose == "" {
+    start(cfg, task, agent, id, root, None)
+  } else {
+    @docker.with_services(id, task.compose, task.path, root, work, network => {
+      start(cfg, task, agent, id, root, Some(network))
+    })
+  }
+}
+
+///|
+/// Start the task container, run the agent once, then grade. With task
+/// services, the task container joins their internal network instead of none.
+async fn start(
+  cfg : Config,
+  task : @task.Task,
+  agent : Agent,
+  id : String,
+  root : String,
+  services : String?,
+) -> @trial.Outcome {
+  let networks = match services {
+    Some(network) => [network]
+    None => ["none"]
+  }
+  let args = @resource.limits(id, root + "/workspace", networks~)
+  args.append(tools_mount(task))
   args.append([
     "-d",
     "--entrypoint",
@@ -78,7 +117,23 @@ async fn execute(
   ])
   defer @docker.cleanup(id)
   @docker.checked(args) |> ignore
-  run_trial(() => invoke(cfg, task, agent, id, root), () => {
-    @submission.verify(id, task.path + "/verify.sh")
+  run_trial(() => invoke(cfg, task, agent, id, root, services), () => {
+    @submission.verify(id, task.path, root)
   })
+}
+
+///|
+/// A task's optional `tools/` directory (for example a submission client) is
+/// mounted read-only at /moonharbor/tools in the task and agent containers.
+async fn tools_mount(task : @task.Task) -> Array[String] {
+  let tools = task.path + "/tools"
+  guard @fs.exists(tools) && @fs.kind(tools, follow_symlink=false) is Directory else {
+    return []
+  }
+  [
+    "--mount",
+    "type=bind,source=" +
+    @fs.realpath(tools) +
+    ",target=/moonharbor/tools,readonly",
+  ]
 }

@@ -24,6 +24,7 @@ async fn run(cfg : Config, rollout : Bool, pinned? : Agent) -> String {
   println("\{count} trials → \{root}")
   let mut errors = 0
   let mut passes = 0
+  let mut reward = 0.0
   @scheduler.schedule(count, cfg.concurrency, i => {
     let result = @runner.trial(
       root,
@@ -37,6 +38,9 @@ async fn run(cfg : Config, rollout : Bool, pinned? : Agent) -> String {
       Passed => passes += 1
       Failed => ()
     }
+    if !(result.status() is Error(_)) {
+      reward += result.outcome.score.reward
+    }
   })
   let summary : Json = {
     "version": 1,
@@ -44,6 +48,12 @@ async fn run(cfg : Config, rollout : Bool, pinned? : Agent) -> String {
     "passed": passes,
     "errors": errors,
     "failed": count - passes - errors,
+    // Mean test pass fraction; errors count as zero.
+    "mean_reward": if count > 0 {
+      reward / count.to_double()
+    } else {
+      0.0
+    },
   }
   @fs.write_file(root + "/summary.json", summary.stringify())
   println(summary.stringify())

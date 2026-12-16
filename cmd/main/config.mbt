@@ -17,10 +17,12 @@ fn config(ctx : @admiral.Context, release? : String) -> Config raise {
   let samples = number(ctx.get_string_required("samples"), 1000)
   let timeout = number(ctx.get_string_required("timeout"), 86400)
   let steps = number(ctx.get_string_required("steps"), 10000)
-  let network = match ctx.get_string_required("agent-network") {
-    "bridge" => true
-    "none" => false
-    _ => fail("--agent-network must be bridge or none")
+  let (network, inference_only) = match
+    ctx.get_string_required("agent-network") {
+    "bridge" => (true, false)
+    "none" => (false, false)
+    "inference-only" => (false, true)
+    _ => fail("--agent-network must be bridge, inference-only or none")
   }
   let forward = ctx.get_strings("agent-env")
   for v in forward {
@@ -31,6 +33,22 @@ fn config(ctx : @admiral.Context, release? : String) -> Config raise {
       fail(
         "--agent-env requires a defined environment variable NAME, not a value",
       )
+    }
+  }
+  if inference_only {
+    let url = (name : String) => forward.contains(name) &&
+      @env.get_env_var(name) is Some(base) &&
+      (base.has_prefix("https://") || base.has_prefix("http://"))
+    guard !model.trim().is_empty() &&
+      (url("OPENAI_BASE_URL") ||
+      url("ANTHROPIC_BASE_URL") ||
+      forward.contains("ANTHROPIC_API_KEY")) else {
+      fail(
+        "inference-only requires --model and --agent-env OPENAI_BASE_URL or ANTHROPIC_BASE_URL with an HTTP(S) URL, or --agent-env ANTHROPIC_API_KEY",
+      )
+    }
+    if forward.contains("ANTHROPIC_BASE_URL") && !url("ANTHROPIC_BASE_URL") {
+      fail("ANTHROPIC_BASE_URL must be an HTTP(S) URL")
     }
   }
   guard dataset != "" && !agents.is_empty() else {
@@ -45,6 +63,7 @@ fn config(ctx : @admiral.Context, release? : String) -> Config raise {
     timeout,
     steps,
     network,
+    inference_only,
     forward,
   }
 }

@@ -9,6 +9,7 @@ pub(all) struct Config {
   timeout : Int32
   steps : Int32
   network : Bool
+  inference_only : Bool
   forward : Array[String]
 }
 
