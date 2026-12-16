@@ -35,6 +35,47 @@ let session_root = "/tmp/openseek"
 let result_file = "/tmp/openseek-result.json"
 
 ///|
+/// Programs a task provides for the agent, such as `swe-agi-submit`.
+let tools_dir = "/moonharbor/tools"
+
+///|
+let addendum_file = "/tmp/openseek-addendum.md"
+
+///|
+/// System prompt addendum telling OpenSeek how to run task-provided programs:
+/// they are not on the mbtx spawn allowlist, so a snippet must ask to run
+/// outside the mbtx policy, which this adapter approves.
+fn tools_note(tools : Array[String]) -> String {
+  let names = tools.map(t => "`\{tools_dir}/\{t}`").join(", ")
+  let example = tools_dir + "/" + tools[0]
+  (
+    $|## Task-provided programs
+    $|
+    $|This task provides \{names}. When the task tells you to run one of
+    $|them (for example to submit your work to an evaluation server), run it
+    $|from an `mbtx` snippet with `"escalated": true`. It is outside the
+    $|default spawn allowlist, and escalation is approved automatically in
+    $|this session. Pass the program's arguments exactly as the task gives them:
+    $|
+    $|```mbtx
+    $|---
+    $|import { "moonbitlang/core/async/process" }
+    $|---
+    $|async fn main {
+    $|  let r = @process.run("\{example}", [/* arguments from the task */],
+    $|    stdin=Empty, stdout=Collect, stderr=Collect)
+    $|  println(r.stdout_text())
+    $|  println(r.stderr_text())
+    $|  println("exit=" + r.exit_code.to_string())
+    $|}
+    $|```
+    $|
+    $|A run can take minutes; if it moves to the background, wait for it with
+    $|`job_wait`. Use escalation only for these programs.
+  )
+}
+
+///|
 /// Long tool inputs and outputs are cut to keep the trajectory small.
 let max_chars = 20000
 
@@ -254,6 +295,16 @@ async fn main {
     "Implement from the supplied specification and workspace. Use only the standard library and task-supplied dependencies. Do not search for or download community modules or reference implementations; external network access is disabled.\n\n"
   } else {
     ""
+  }
+  // The container is the sandbox, as for the other CLI agents; escalation
+  // lets a snippet start the task's own programs, such as its submit client.
+  let tools = (@fs.readdir(tools_dir, sort=true) catch { _ => [] }).filter(t => {
+    !t.has_prefix(".")
+  })
+  if tools.length() > 0 {
+    @fs.write_text(addendum_file, tools_note(tools))
+    vars["OPENSEEK_SYSTEM_PROMPT_ADDENDUM_FILE"] = addendum_file
+    vars["OPENSEEK_APPROVAL"] = "always"
   }
   let task = policy + @fs.read_text(path)
   let converter = { calls: {}, users: 0, steps: 0, done: 0 }

@@ -20,12 +20,32 @@ async fn main {
       .stdout_text()
       .trim()
       .to_owned()
+    // A task-provided program, as the swe-agi submit client is mounted.
+    let tools = @fs.tmpdir(prefix="mh-openseek-tools-")
+    defer (@fs.remove(tools, recursive=true) catch { _ => () })
+    @fs.write_text(tools + "/fake-submit", "#!/bin/sh\necho SUBMITTED \"$@\"\n")
+    @process.run("chmod", ["755", tools + "/fake-submit"]) |> ignore
     @process.run(
       "docker",
       [
-        "run", "--rm", "-i", "--network=none", "--memory=512m", "--user", uid, "-w",
-        "/work", "--entrypoint", "moon", "moonharbor-openseek:0.9.2", "run", "-",
-        "--", "inside",
+        "run",
+        "--rm",
+        "-i",
+        "--network=none",
+        "--memory=512m",
+        "--user",
+        uid,
+        "-v",
+        "\{tools}:/moonharbor/tools:ro",
+        "-w",
+        "/work",
+        "--entrypoint",
+        "moon",
+        "moonharbor-openseek:0.9.2",
+        "run",
+        "-",
+        "--",
+        "inside",
       ],
       stdin=FromFile("tests/openseek.mbtx"),
     )
@@ -36,6 +56,44 @@ async fn main {
   let server = @http.Server(@socket.Addr::parse("127.0.0.1:0"))
   defer server.close()
   let mut seen = false
+  let mut requests = 0
+  let mut submitted = false
+  // The first reply runs the task's program outside the mbtx policy.
+  let source =
+    #|---
+    #|import { "moonbitlang/core/async/process" }
+    #|---
+    #|async fn main {
+    #|  let r = @process.run("/moonharbor/tools/fake-submit", ["--project", "demo"], stdin=Empty, stdout=Collect, stderr=Collect)
+    #|  println(r.stdout_text())
+    #|}
+  let call : Json = {
+    "choices": [
+      {
+        "index": 0,
+        "delta": {
+          "role": "assistant",
+          "tool_calls": [
+            {
+              "index": 0,
+              "id": "call_1",
+              "type": "function",
+              "function": {
+                "name": "mbtx",
+                "arguments": (
+                  {
+                    "description": "Submit",
+                    "source": source,
+                    "escalated": true,
+                  } : Json).stringify(),
+              },
+            },
+          ],
+        },
+        "finish_reason": Json::null(),
+      },
+    ],
+  }
   @async.with_timeout(30000, () => {
     @async.with_task_group(group => {
       group.spawn(no_wait=true, () => {
@@ -43,15 +101,31 @@ async fn main {
           (req, conn) => {
             let text = @utf8.decode(conn.read_all())
             let body = @json.parse(text)
-            seen = req.path == "/v1/chat/completions" &&
-              body is { "model": "custom-model", .. } &&
-              text.contains("test-instruction")
-            let response =
-              #|data: {"choices":[{"index":0,"delta":{"role":"assistant","content":"TEST_ANSWER"},"finish_reason":null}]}
-              #|
-              #|data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}
-              #|
-              #|data: [DONE]
+            requests += 1
+            if requests == 1 {
+              seen = req.path == "/v1/chat/completions" &&
+                body is { "model": "custom-model", .. } &&
+                text.contains("test-instruction") &&
+                text.contains("/moonharbor/tools/fake-submit")
+            } else {
+              submitted = submitted || text.contains("SUBMITTED --project demo")
+            }
+            let response = if requests == 1 {
+              "data: \{call.stringify()}\n\n" +
+              (
+                #|data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}
+                #|
+                #|data: [DONE]
+              )
+            } else {
+              (
+                #|data: {"choices":[{"index":0,"delta":{"role":"assistant","content":"TEST_ANSWER"},"finish_reason":null}]}
+                #|
+                #|data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}
+                #|
+                #|data: [DONE]
+              )
+            }
             conn.send_response(200, "OK", extra_headers={
               "Content-Type": "text/event-stream",
             })
@@ -68,26 +142,37 @@ async fn main {
         extra_env={
           "MOONHARBOR_MODEL": "custom-model",
           "MOONHARBOR_INSTRUCTION": "/tmp/instruction.md",
-          "MOONHARBOR_STEPS": "2",
+          "MOONHARBOR_STEPS": "3",
           "OPENAI_API_KEY": "dummy",
           "OPENAI_BASE_URL": "http://127.0.0.1:\{server.local_addr().port}/v1",
           "OPENSEEK_RETRY_ATTEMPTS": "1",
         },
       )
       assert_true(seen)
+      // The task's program ran, and its output reached the model.
+      assert_true(submitted)
       // The session is replayed as MoonHarbor events: one step per model
       // reply, then the run's result.
       let events = result
         .stdout_text()
         .split("\n")
         .filter(l => !l.is_empty())
-        .map(l => try @json.parse(l.to_owned()) catch { _ => Json::null() })
+        .map(l => @json.parse(l.to_owned()) catch { _ => Json::null() })
         .collect()
       assert_true(
-        events.iter().any(e => e is { "event": { "type": "step", "response": "TEST_ANSWER", .. }, .. }),
+        events
+        .iter()
+        .any(e => {
+          e
+          is { "event": { "type": "step", "response": "TEST_ANSWER", .. }, .. }
+        }),
       )
       assert_true(
-        events.iter().any(e => e is { "event": { "type": "result", "status": "completed", .. }, .. }),
+        events
+        .iter()
+        .any(e => {
+          e is { "event": { "type": "result", "status": "completed", .. }, .. }
+        }),
       )
     })
   })

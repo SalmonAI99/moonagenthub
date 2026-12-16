@@ -9,6 +9,8 @@ test "registry URLs and names" {
   assert_eq(slugify("1797-ab/Mini SWE"), "1797-ab-mini-swe")
   assert_eq(benchmark_of(".moonharbor/swe-agi-v3"), "swe-agi")
   assert_eq(benchmark_of("examples/tasks/"), "tasks")
+  assert_eq(dataset_variant(".moonharbor/swe-agi-v4/csv"), "swe-agi-v4")
+  assert_eq(dataset_variant("/home/u/examples/tasks"), "tasks")
 }
 
 ///|
@@ -21,7 +23,7 @@ async test "package_job writes registry runs without local paths" {
   @fs.mkdir(job + "/trials/t2", recursive=true)
   @fs.write_file(
     job + "/job.json",
-    "{\"version\":1,\"config\":{\"dataset\":\"\{root}/data/swe-agi\",\"model\":\"m1\",\"samples\":1,\"steps\":20,\"timeout\":60,\"network\":false}}",
+    "{\"version\":1,\"config\":{\"dataset\":\"\{root}/data/swe-agi\",\"model\":\"m1\",\"samples\":1,\"steps\":20,\"timeout\":60,\"network\":false,\"inference_only\":true,\"forward\":[\"OPENAI_API_KEY\"]},\"agents\":[{\"name\":\"mini-swe\",\"image\":\"sha256:feed\"}]}",
   )
   @fs.write_file(
     job + "/trials/t1/result.json",
@@ -48,9 +50,18 @@ async test "package_job writes registry runs without local paths" {
       "agent": "mini-swe",
       "model": "m1",
       "trials": 1,
+      "config": {
+        "steps": 20,
+        "inference_only": true,
+        "forward": ["OPENAI_API_KEY"],
+        "dataset": "swe-agi",
+        "image": "sha256:feed",
+        ..
+      },
       ..
     },
   )
+  assert_false(read(run + "/run.json").contains(root))
   let result = read(run + "/trials/t1/result.json")
   assert_false(result.contains(root))
   assert_true(result.contains("\"task\":\"toml\""))

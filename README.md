@@ -138,7 +138,7 @@ For real inference, set `OPENAI_BASE_URL`, `OPENAI_API_KEY` and `MODEL` in your 
 
 **Prevent downloading community solutions:** use `--agent-network inference-only`, not `bridge`. Each Docker agent gets a dedicated internal Docker network with no default route. A separate relay built on `moonharbor-swe-agi:local` receives the explicitly forwarded `OPENAI_BASE_URL`, `ANTHROPIC_BASE_URL` and their optional keys `OPENAI_API_KEY` and `ANTHROPIC_API_KEY` (forwarding only `ANTHROPIC_API_KEY` means `https://api.anthropic.com`). It accepts only POSTs for the selected model: Chat Completions and Responses to the OpenAI-compatible endpoint, Messages to the Anthropic one. It refuses hosted tools (web search, file search, code execution, remote MCP), so only tools the agent runs itself remain. The agent receives relay URLs and placeholder keys for the configured endpoints only. Other `--agent-env` names still go to the agent. Use a trusted model endpoint without built-in retrieval. The OpenSeek runtime omits the Mooncakes registry and package cache. Task-provided files and dependencies remain readable. This does not constrain native host agents or change running trials. Requires Docker supporting isolated bridge gateway mode and multiple `--network` flags. Test on Docker Desktop with `moon run tests/inference.mbtx`.
 
-The adapter passes `--steps` as OpenSeek's per-turn maximum and runs headless `run` in `/work`, keeping its session under `/tmp/openseek` in the agent container. The trial timeout bounds the whole invocation. Only enable networking and forward credentials to trusted agents; these flags apply to every Docker agent in the job.
+The adapter passes `--steps` as OpenSeek's per-turn maximum and runs headless `run` in `/work`, keeping its session under `/tmp/openseek` in the agent container. The trial timeout bounds the whole invocation. OpenSeek runs code only through `mbtx` snippets, whose sandbox may start only `moon` and `moonx`. When the task mounts programs in `/moonharbor/tools` (such as `swe-agi-submit`), the adapter sets `--approval always` and adds a system prompt note: a snippet that asks for `escalated` runs once outside that sandbox, so the agent can submit to the evaluation server. The container stays the sandbox, as for Codex and Claude Code, and `inference-only` still blocks the network. `moon run tests/openseek.mbtx` checks that an escalated snippet runs a mounted program. Only enable networking and forward credentials to trusted agents; these flags apply to every Docker agent in the job.
 
 ## Codex, Claude Code and Pi (installed Docker agents)
 
@@ -238,8 +238,10 @@ Jobs include `job.json`, `summary.json`, and a static report. Each trial has `wo
 ## Results hub: view and upload
 
 The [MoonHarbor Hub](../moonbitlangBench) is a MoonBit web server. It shows
-leaderboards per benchmark, a task × run heatmap, and each trial's tests and
-trajectory. The same program runs locally and as the public site.
+leaderboards per benchmark, run-against-run comparisons, scores grouped by agent,
+model or agent environment (step limit, timeout, samples, network, dataset),
+time and token efficiency, task difficulty, a task × run heatmap, and each trial's
+tests and trajectory. The same program runs locally and as the public site.
 
 ```sh
 ./moonharbor view                        # every job under MOONHARBOR_JOBS
@@ -250,7 +252,7 @@ trajectory. The same program runs locally and as the public site.
 
 `view` runs the hub from `MOONHARBOR_HUB_SRC` (default `../moonbitlangBench`) with `moon run`. The first start compiles the hub. Pages pick up new and finished trials while you watch. `--static` writes the old single-file `index.html` instead, and needs no hub checkout.
 
-`upload` adds the job to the results registry, by default https://github.com/SalmonAI99/moonBench-submissions. Override it with `--registry <git-url>` or `MOONHARBOR_REGISTRY`. The benchmark is the dataset folder's name, with `swe-agi-v3`-style suffixes dropped. Override it with `--benchmark`. Each agent becomes one run, `benchmarks/<benchmark>/runs/<job>-<agent>/`, with `run.json`. Each finished trial adds `result.json`, `tests.json`, `trajectory.json` and `trajectory.jsonl` (each if at most 8 MiB) and `instruction.md`. `--agent` limits the upload to one agent.
+`upload` adds the job to the results registry, by default https://github.com/SalmonAI99/moonBench-submissions. Override it with `--registry <git-url>` or `MOONHARBOR_REGISTRY`. The benchmark is the dataset folder's name, with `swe-agi-v3`-style suffixes dropped. Override it with `--benchmark`. Each agent becomes one run, `benchmarks/<benchmark>/runs/<job>-<agent>/`, with `run.json`. Its `config` records the agent environment so the hub can compare configurations: samples, steps, timeout, network mode, concurrency, the names (never values) of forwarded variables, the dataset folder name and the agent image digest. Each finished trial adds `result.json`, `tests.json`, `trajectory.json` and `trajectory.jsonl` (each if at most 8 MiB) and `instruction.md`. `--agent` limits the upload to one agent.
 
 Workspaces, raw agent output and unfinished trials are never uploaded. Task paths and your home folder are replaced in the files that are uploaded. Review `<job>/upload` with `--dry-run` first: trajectories can still contain anything the agent printed.
 

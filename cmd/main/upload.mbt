@@ -53,6 +53,22 @@ fn benchmark_of(dataset : String) -> String {
 }
 
 ///|
+/// The dataset folder naming the benchmark variant, e.g. `swe-agi-v4` for
+/// `.moonharbor/swe-agi-v4/csv`. Only this name is uploaded, never the path.
+fn dataset_variant(dataset : String) -> String {
+  for part in dataset.split("/") {
+    let low = part.to_lower()
+    if low.contains("swe-agi") ||
+      low.contains("sweagi") ||
+      low.contains("swe_agi") ||
+      low.contains("programbench") {
+      return part.to_owned()
+    }
+  }
+  base_name(dataset)
+}
+
+///|
 /// `https://github.com/owner/repo(.git)` or `git@github.com:owner/repo(.git)`.
 fn github_repo(url : String) -> String? {
   let rest = match url.strip_prefix("https://github.com/") {
@@ -113,6 +129,14 @@ async fn package_job(
   let bench = match benchmark {
     Some(b) => slugify(b)
     None => benchmark_of(text("dataset"))
+  }
+  let images : Map[String, String] = Map([])
+  if meta is { "agents": Array(agents), .. } {
+    for a in agents {
+      if a is { "name": String(n), "image": String(i), .. } {
+        images[n] = i
+      }
+    }
   }
   let job_name = base_name(job)
   let created = match job_name.find("-") {
@@ -190,6 +214,12 @@ async fn package_job(
         "steps": get("steps"),
         "timeout": get("timeout"),
         "network": get("network"),
+        "inference_only": get("inference_only"),
+        "concurrency": get("concurrency"),
+        // Variable names only: values are never in job.json.
+        "forward": get("forward"),
+        "dataset": dataset_variant(text("dataset")),
+        "image": images.get(agent).unwrap_or(""),
       },
     }
     @fs.write_file(run_dir + "/run.json", run.stringify(indent=2) + "\n")

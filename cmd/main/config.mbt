@@ -36,13 +36,17 @@ fn config(ctx : @admiral.Context, release? : String) -> Config raise {
     }
   }
   if inference_only {
-    let url = (name : String) => forward.contains(name) &&
+    let url = (name : String) => {
+      forward.contains(name) &&
       @env.get_env_var(name) is Some(base) &&
       (base.has_prefix("https://") || base.has_prefix("http://"))
+    }
     guard !model.trim().is_empty() &&
-      (url("OPENAI_BASE_URL") ||
-      url("ANTHROPIC_BASE_URL") ||
-      forward.contains("ANTHROPIC_API_KEY")) else {
+      (
+        url("OPENAI_BASE_URL") ||
+        url("ANTHROPIC_BASE_URL") ||
+        forward.contains("ANTHROPIC_API_KEY")
+      ) else {
       fail(
         "inference-only requires --model and --agent-env OPENAI_BASE_URL or ANTHROPIC_BASE_URL with an HTTP(S) URL, or --agent-env ANTHROPIC_API_KEY",
       )

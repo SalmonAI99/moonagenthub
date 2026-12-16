@@ -85,13 +85,7 @@ async fn invoke(
         )
       }
       if cfg.inference_only {
-        @docker.with_inference(
-          id,
-          cfg.model,
-          cfg.forward,
-          launch,
-          services?,
-        )
+        @docker.with_inference(id, cfg.model, cfg.forward, launch, services?)
       } else {
         launch(if cfg.network { "bridge" } else { "none" })
       }
