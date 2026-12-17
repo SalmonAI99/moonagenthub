@@ -1,0 +1,247 @@
+----
+import {
+  "moonbitlang/core/async/fs",
+  "moonbitlang/core/async/process",
+  "moonbitlang/core/env",
+  "moonbitlang/core/path",
+  "moonbitlang/core/string",
+}
+----
+
+///|
+/// Upstream verifier files, copied unchanged into each task's verifier/.
+let upstream_tests : Array[String] = [
+  "test.sh", "run_script.sh", "parser.py", "config.json", "test_patch.patch",
+]
+
+///|
+/// Instance ids name directories, so allow only plain characters.
+fn plain(id : String) -> Bool {
+  id != "" &&
+  !id.has_prefix(".") &&
+  !id.has_prefix("-") &&
+  id.iter().all(c => c is ('A'..='Z' | 'a'..='z' | '0'..='9' | '_' | '.' | '-'))
+}
+
+///|
+/// The value of a `key = "value"` line in upstream's task.toml.
+fn toml_string(text : String, key : String) -> String? {
+  for line in text.split("\n") {
+    if line.trim().strip_prefix(key) is Some(rest) &&
+      rest.trim().strip_prefix("=") is Some(value) &&
+      value.trim().strip_prefix("\"") is Some(value) &&
+      value.strip_suffix("\"") is Some(value) {
+      return Some(value.to_owned())
+    }
+  }
+  None
+}
+
+///|
+/// The image upstream's Dockerfile builds from. v2 Dockerfiles are one FROM line.
+async fn image_of(src : String) -> String {
+  let docker = @fs.read_text(src + "/environment/Dockerfile")
+  let lines = docker
+    .split("\n")
+    .map(l => l.trim())
+    .filter(l => l != "" && !l.has_prefix("#"))
+    .collect()
+  guard lines is [line] && line.strip_prefix("FROM ") is Some(image) else {
+    fail(src + ": expected a Dockerfile with only a FROM line")
+  }
+  let image = image.trim().to_owned()
+  guard image != "" &&
+    !image.has_prefix("-") &&
+    image.iter().all(c => {
+      c is ('A'..='Z' | 'a'..='z' | '0'..='9' | '.' | '_' | ':' | '/' | '@' | '-')
+    }) else {
+    fail(src + ": invalid image " + image)
+  }
+  let declared = toml_string(@fs.read_text(src + "/task.toml"), "docker_image")
+  guard declared is (None | Some("")) || declared == Some(image) else {
+    fail(src + ": task.toml and Dockerfile name different images")
+  }
+  image
+}
+
+///|
+let delimiter = "MOONHARBOR_GOLD_PATCH_EOF"
+
+///|
+/// The oracle: upstream's solve.sh with the gold patch inline. MoonHarbor
+/// pipes it to /bin/sh in the task container, working in /app.
+fn solution(patch : String) -> String raise {
+  guard !patch.split("\n").any(l => l == delimiter) else {
+    fail("gold patch contains the heredoc delimiter")
+  }
+  let patch = if patch.has_suffix("\n") { patch } else { patch + "\n" }
+  (
+    $|# SWE-bench Pro gold patch (source files only), applied as upstream solve.sh.
+    $|cd /app
+    $|cat > /tmp/gold_patch.diff <<'\{delimiter}'
+    $|\{patch}\{delimiter}
+    $|git apply --verbose /tmp/gold_patch.diff || patch --fuzz=5 -p1 -i /tmp/gold_patch.diff
+    $|
+  )
+}
+
+///|
+let note =
+  #|
+  #|
+  #|## MoonHarbor execution
+  #|The repository is at /app; /work is the same files. There is no network
+  #|access. When you exit, MoonHarbor runs the benchmark's hidden tests once on
+  #|your final files in /app.
+
+///|
+async fn convert(
+  src : String,
+  dest : String,
+  launcher : String,
+  report : String,
+) -> Unit {
+  let image = image_of(src)
+  @fs.mkdir(dest)
+  @fs.write_text(
+    dest + "/task.toml",
+    (
+      $|version = 1
+      $|image = "\{image}"
+      $|workdir = "/app"
+      $|# Upstream images are amd64 only; other hosts emulate them.
+      $|platform = "linux/amd64"
+      $|# Upstream asks for 1 CPU and 4 GiB; test runners start many processes.
+      $|memory_mb = 4096
+      $|cpus = 1
+      $|pids = 4096
+      $|
+    ),
+  )
+  @fs.write_text(
+    dest + "/instruction.md",
+    @fs.read_text(src + "/instruction.md").trim_end(chars=" \n\t\r").to_owned() +
+    note +
+    "\n",
+  )
+  @fs.write_text(
+    dest + "/solution.sh",
+    solution(@fs.read_text(src + "/solution/gold_patch.diff")),
+  )
+  @fs.write_text(dest + "/verify.sh", launcher)
+  let verifier = dest + "/verifier"
+  @fs.mkdir(verifier)
+  for name in upstream_tests {
+    @fs.write_binary(
+      verifier + "/" + name,
+      @fs.read_binary(src + "/tests/" + name),
+    )
+  }
+  @fs.write_text(verifier + "/report.py", report)
+}
+
+///|
+fn usage() -> String {
+  "moon run datasets/swe_bench_pro/import.mbtx -- V2_TASKS [INSTANCE ...] [--repo NAME]... [--hard51] [--limit N] [--out DIR]"
+}
+
+///|
+async fn main {
+  let args = @env.args()
+  let ids : Array[String] = []
+  let repos : Array[String] = []
+  let mut source = ""
+  let mut out = ".moonharbor/swe-bench-pro"
+  let mut hard = false
+  let mut limit = -1
+  let mut i = 1
+  while i < args.length() {
+    let arg = args[i]
+    i += 1
+    match arg {
+      "--out" | "--repo" | "--limit" => {
+        guard i < args.length() else { fail("missing value for " + arg) }
+        let value = args[i]
+        i += 1
+        match arg {
+          "--out" => out = value
+          "--repo" => repos.push(value)
+          _ =>
+            limit = @string.parse_int(value) catch {
+                _ => fail("--limit expects a number")
+              }
+        }
+      }
+      "--hard51" => hard = true
+      "--help" | "-h" => {
+        println(usage())
+        return
+      }
+      _ if arg.has_prefix("-") => fail("unknown option " + arg)
+      _ if source == "" => source = arg
+      _ => ids.push(arg)
+    }
+  }
+  guard source != "" else { fail(usage()) }
+  let root = @fs.realpath(source)
+  let available = @fs.readdir(root, sort=true).filter(name => {
+    plain(name) && name.has_prefix("instance_")
+  })
+  guard !available.is_empty() else {
+    fail(root + ": expected SWE-bench_Pro-os/v2/tasks")
+  }
+  for id in ids {
+    guard available.contains(id) else { fail("unknown instance " + id) }
+  }
+  let hard_ids = if hard {
+    @fs.read_text(root + "/../hard51_ids.txt")
+    .split("\n")
+    .map(l => l.trim().to_owned())
+    .filter(l => l != "")
+    .collect()
+  } else {
+    []
+  }
+  // instance_<owner>__<repo>-<commit>...: --repo matches owner or repo.
+  fn repo_matches(id : String) -> Bool {
+    let name = id.strip_prefix("instance_").unwrap().to_owned()
+    repos.is_empty() ||
+    repos.iter().any(r => {
+      name.has_prefix(r + "__") || name.contains("__" + r + "-")
+    })
+  }
+  let selected = available.filter(id => {
+    (ids.is_empty() || ids.contains(id)) &&
+    (!hard || hard_ids.contains(id)) &&
+    repo_matches(id)
+  })
+  let selected = if limit >= 0 && limit < selected.length() {
+    selected[:limit].to_owned()
+  } else {
+    selected
+  }
+  guard !selected.is_empty() else { fail("no instances match") }
+  let parent = @path.Path(out).dirname().to_string()
+  @fs.mkdir(parent, recursive=true, allow_existing=true)
+  let base = @fs.realpath(parent)
+  guard !@fs.exists(out) && base != root && !base.has_prefix(root + "/") else {
+    fail("choose a new output directory outside the source tree")
+  }
+  let launcher = @fs.read_text("datasets/swe_bench_pro/verify.sh")
+  let report = @fs.read_text("datasets/swe_bench_pro/report.py")
+  let tmp = @process.run(
+      "mktemp",
+      ["-d", base + "/.import.XXXXXXXX"],
+      stdout=Collect,
+    )
+    .stdout_text()
+    .trim()
+    .to_owned()
+  errdefer @fs.remove(tmp, recursive=true)
+  for id in selected {
+    convert(root + "/" + id, tmp + "/" + id, launcher, report)
+  }
+  @fs.rename(tmp, out, replace=false)
+  println("Imported \{selected.length()} instances")
+  println("Dataset: " + out)
+}

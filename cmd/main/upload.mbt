@@ -47,6 +47,8 @@ fn benchmark_of(dataset : String) -> String {
     "swe-agi"
   } else if low.contains("programbench") {
     "programbench"
+  } else if low.contains("moonbit-swe") {
+    "moonbit-swe"
   } else {
     slugify(base_name(dataset))
   }
@@ -61,7 +63,8 @@ fn dataset_variant(dataset : String) -> String {
     if low.contains("swe-agi") ||
       low.contains("sweagi") ||
       low.contains("swe_agi") ||
-      low.contains("programbench") {
+      low.contains("programbench") ||
+      low.contains("moonbit-swe") {
       return part.to_owned()
     }
   }

@@ -197,7 +197,22 @@ Mini-SWE, OpenSeek, Codex, Claude Code and Pi each have their own containerized 
 
 ## Tasks, monitoring and rollouts
 
-`--dataset` accepts a task or a directory of tasks. Include `task.toml` (`version = 1` and `image = "ubuntu:24.04"`), `instruction.md`, and `verify.sh`. Optionally add a `workspace/` template and `solution.sh` for the oracle. Task images must support `/bin/sh` and `sleep infinity`. For tasks with a `verifier/` directory, the runner copies it into a temporary directory inside the task container after agent exit, and sets `MOONHARBOR_VERIFIER` to that path for `verify.sh` only. The verifier runs with `/bin/sh -eu`; exit 0 = pass, 1 = wrong answer, other statuses = error. Every task image must provide `mktemp`.
+`--dataset` accepts a task or a directory of tasks. Include `task.toml` (`version = 1` and `image = "ubuntu:24.04"`), `instruction.md`, and `verify.sh`. Optionally add a `workspace/` template and `solution.sh` for the oracle. Task images must support `/bin/sh` and `sleep infinity`. The task container gets 512 MiB, one CPU and 128 processes by default. A task can raise them in `task.toml` with `memory_mb` (integer, 64 to 1048576), `cpus` (0.1 to 256) and `pids` (16 to 1000000), for example `memory_mb = 4096` for large test suites. Agent containers keep the defaults. `platform = "linux/amd64"` pulls and runs the task image for that platform, for images published for one architecture only; on Apple Silicon Docker then emulates it (enable Rosetta in Docker Desktop for speed). Agent images stay native. For tasks with a `verifier/` directory, the runner copies it into a temporary directory inside the task container after agent exit, and sets `MOONHARBOR_VERIFIER` to that path for `verify.sh` only. The verifier runs with `/bin/sh -eu`; exit 0 = pass, 1 = wrong answer, other statuses = error. Every task image must provide `mktemp`.
+
+### Project inside the image (`workdir`)
+
+Some benchmarks ship each repository, with its dependencies installed, inside the task image, for example at `/app`. Name that directory in `task.toml`:
+
+```toml
+version = 1
+image = "example/project:tag"
+workdir = "/app"
+memory_mb = 4096
+```
+
+For each trial, MoonHarbor creates a Docker volume, fills it from the image's `/app`, and gives the files to the workspace owner's uid. It mounts the volume at `/app` and at `/work` in the task container and in Docker agents, with `/app` as the working directory. So paths the image already uses (such as `PYTHONPATH=/app`) point at the agent's edited files, and agents that work in `/work` see the same files. `MOONHARBOR_WORKDIR` tells agents the directory. The oracle's `solution.sh` and `verify.sh` also run in `/app`. Host agents (`exec:` and `local:`) start in an empty directory; use `MOONHARBOR_TASK_CONTAINER` to run commands in the task container, as `local:agents/mini-swe` does.
+
+The volume is removed after the trial. If the directory is a git repository and the image has `git`, the trial keeps `model.patch`: the agent's changes, including new files and commits, as a binary diff against the directory as the agent found it (files git ignores are left out), taken after the agent exits and before grading. `workdir` must be an absolute directory with files in it, other than `/work`, `/tmp` or `/moonharbor`. It cannot be combined with `compose` or a `workspace/` folder.
 
 ### Task services (Docker Compose)
 

@@ -11,6 +11,12 @@ test "registry URLs and names" {
   assert_eq(benchmark_of("examples/tasks/"), "tasks")
   assert_eq(dataset_variant(".moonharbor/swe-agi-v4/csv"), "swe-agi-v4")
   assert_eq(dataset_variant("/home/u/examples/tasks"), "tasks")
+  // MoonBit SWE-bench: train and test are variants of one benchmark.
+  assert_eq(benchmark_of("../swe-bench-mbt/out/moonbit-swe-test"), "moonbit-swe")
+  assert_eq(
+    dataset_variant("out/moonbit-swe-test/moonbitlang__async-745"),
+    "moonbit-swe-test",
+  )
 }
 
 ///|

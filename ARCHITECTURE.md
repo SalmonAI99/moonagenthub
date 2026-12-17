@@ -12,6 +12,7 @@ A **job** combines tasks, agents and samples. A **trial** runs one agent on one 
     engine/scheduler/           Assign trials to a bounded worker pool
       engine/runner/trial.mbt   Prepare workspace, timeout, task services and task container
         environment/docker/compose.mbt  Optional task services: one Compose project per trial
+        environment/docker/workdir.mbt  Optional workdir: a per-trial volume filled from the task image
         engine/runner/invoke.mbt    Launch the agent once
         engine/submission/          Stage verifier/, run verify.sh, collect $MOONHARBOR_REPORT
         engine/runner/logs.mbt      Import completed stdout and stderr
@@ -33,7 +34,7 @@ A **job** combines tasks, agents and samples. A **trial** runs one agent on one 
 | `engine/scheduler/` | Concurrency and work allocation |
 | `engine/runner/` | Agent and run configuration, invocation, timeout, cleanup and log capture |
 | `engine/submission/` | Final grading only, not an interactive submission server |
-| `engine/resource/` | Container CPU, memory, process, network and workspace options |
+| `engine/resource/` | Container CPU, memory, process, network and workspace options (task limits come from `task.toml`) |
 | `environment/docker/` | Docker execution, builds, cleanup, task services (Compose) and the optional inference-only relay |
 | `environment/local/` | Trusted host process execution |
 | `datasets/generic/` | Dataset discovery and v1 manifest validation |
@@ -62,6 +63,6 @@ A task's `compose` file adds sidecar containers, such as SWE-AGI's evaluation se
 
 ## Logs and tests
 
-Each trial keeps its workspace, instruction, raw streams, `trajectory.jsonl` and `result.json` under the job's `trials/` directory. Follow `agent.stdout` or `agent.stderr` during execution. The runner imports them after exit or timeout, preserving order within each stream, not global interleaving. Agent timestamps and step counts are agent-reported. Unknown and malformed output stays nested under an `agent` event.
+Each trial keeps its workspace (or `model.patch` for a `workdir` task), instruction, raw streams, `trajectory.jsonl` and `result.json` under the job's `trials/` directory. Follow `agent.stdout` or `agent.stderr` during execution. The runner imports them after exit or timeout, preserving order within each stream, not global interleaving. Agent timestamps and step counts are agent-reported. Unknown and malformed output stays nested under an `agent` event.
 
 Run `moon test` for package tests, `moon run tests/smoke.mbtx` for the Docker workflow with a local model stub, and `moon run tests/swe_agi.mbtx` after building the SWE-AGI image as described in [README.md](README.md#swe-agi-benchmark).

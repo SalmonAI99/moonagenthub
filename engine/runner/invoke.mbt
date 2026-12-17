@@ -7,6 +7,7 @@ async fn invoke(
   id : String,
   dir : String,
   services : String?,
+  volume? : (String, String),
 ) -> Int32 {
   let work = dir + "/workspace"
   let instruction = dir + "/instruction.md"
@@ -14,6 +15,12 @@ async fn invoke(
     "MOONHARBOR_MODEL": cfg.model,
     "MOONHARBOR_STEPS": cfg.steps.to_string(),
     "MOONHARBOR_TRIAL": id,
+    // The project directory in the task container; /work is the same files.
+    "MOONHARBOR_WORKDIR": if volume is Some((_, d)) {
+      d
+    } else {
+      "/work"
+    },
   }
   match agent.transport {
     Local(exe) => {
@@ -42,7 +49,7 @@ async fn invoke(
           Some(net) if network == "none" || network == net => [net]
           Some(net) => [network, net]
         }
-        let args = @resource.limits(name, work, networks~)
+        let args = @resource.limits(name, work, networks~, volume?)
         args.append(tools_mount(task))
         args.append([
           "--mount",

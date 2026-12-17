@@ -1,0 +1,348 @@
+----
+import {
+  "moonbitlang/core/async/fs",
+  "moonbitlang/core/async/process",
+  "moonbitlang/core/env",
+  "moonbitlang/core/json",
+  "moonbitlang/core/path",
+  "moonbitlang/core/string",
+}
+----
+
+///|
+fn plain(id : String) -> Bool {
+  id != "" &&
+  !id.has_prefix(".") &&
+  !id.has_prefix("-") &&
+  id
+  .iter()
+  .all(c => c is ('A'..<='Z' | 'a'..<='z' | '0'..<='9' | '_' | '.' | '-'))
+}
+
+///|
+/// ProgramBench Docker image name for an instance id (`__` -> `_1776_`).
+fn image_of(org : String, id : String, tag : String) -> String {
+  let parts = id.split("__").collect()
+  let repo = parts.map(p => p.to_owned()).join("_1776_")
+  "\{org}/\{repo}:\{tag}"
+}
+
+///|
+/// Extract `eval_clean_hashes` list items from ProgramBench's `task.yaml`.
+fn parse_hashes(yaml : String) -> Array[String] {
+  let hashes : Array[String] = []
+  let mut in_hashes = false
+  for raw in yaml.split("\n") {
+    let line = raw.trim()
+    if line.has_prefix("eval_clean_hashes:") {
+      in_hashes = true
+      continue
+    }
+    if in_hashes {
+      if line.strip_prefix("- ") is Some(rest) {
+        let v = rest.trim().trim(chars="\"'").to_owned()
+        if v != "" {
+          hashes.push(v)
+        }
+      } else if line != "" && !line.has_prefix("#") {
+        in_hashes = false
+      }
+    }
+  }
+  hashes
+}
+
+///|
+/// Active (non-ignored) branch names from `tests.json`.
+fn active_branches(tests_json : String) -> Array[String] raise {
+  let parsed = @json.parse(tests_json)
+  guard parsed is { "branches": Object(branches), .. } else {
+    fail("tests.json: missing branches object")
+  }
+  let out : Array[String] = []
+  for name, info in branches {
+    let ignored = match info {
+      { "ignored": True, .. } => true
+      _ => false
+    }
+    if !ignored {
+      out.push(name)
+    }
+  }
+  out.sort()
+  out
+}
+
+///|
+fn instruction(language : String) -> String {
+  let lang_section = if language == "" {
+    ""
+  } else if language.to_lower() == "moonbit" {
+    (
+      #|
+      #|## Required implementation language
+      #|
+      #|Implement the program in MoonBit. All core program logic must be authored in
+      #|MoonBit (`.mbt` files and the required MoonBit package/module manifests);
+      #|shell scripts may be used only for building and launching it.
+      #|
+      #|First check that `moon` and `moon version` work inside this container.
+      #|Network access is disabled: use only the preinstalled MoonBit toolchain and
+      #|locally available dependencies.
+      #|
+      #|Your executable `./compile.sh` must build the MoonBit implementation and
+      #|produce a native `./executable` in `/workspace` (also mounted at `/work`)
+      #|from a fresh checkout. `compile.sh` may export `MOON_HOME=/opt/moon` and
+      #|prepend `/opt/moon/bin` to `PATH`. Do not assume the evaluator has a
+      #|JavaScript or Wasm runtime.
+      #|
+      #|Run `moon check --target native`, `moon test --target native`, `moon info`,
+      #|and `moon fmt`, and compare your built executable against observations of
+      #|the reference `./executable` before finishing.
+      #|
+    )
+  } else {
+    "\n## Required implementation language\n\nImplement the program in \{language}.\n"
+  }
+  (
+    $|# ProgramBench Task
+    $|
+    $|Build a new implementation from scratch that matches the externally
+    $|observable behavior of the reference executable located at `./executable`
+    $|in `/workspace` (also mounted at `/work`).
+    $|
+    $|You also have access to the documentation files bundled in the workspace.
+    $|\{lang_section}
+    $|## Rules
+    $|
+    $|- Do NOT search the internet, clone repos, or download packages/source code.
+    $|  External network access is disabled.
+    $|- Do NOT wrap, shim, copy, or delegate to the reference `./executable` or
+    $|  any installed copy of the same tool. The verifier deletes any reference
+    $|  binary and runs `./compile.sh` to build `./executable` from scratch.
+    $|- Do NOT decompile, disassemble, or run `strace`/`ltrace` on `./executable`.
+    $|  Observe `./executable` only by running it with CLI flags, stdin/stdout,
+    $|  or `tmux` (for TUIs).
+    $|- Make sure `./compile.sh` is executable and produces `./executable` in
+    $|  the workspace root without network access.
+    $|- Note: to run `./executable` or `./compile.sh` from OpenSeek `mbtx`
+    $|  snippets, use `"escalated": true` because they are outside the default
+    $|  `moon`/`moonx` allowlist.
+    $|
+    $|## MoonHarbor execution
+    $|
+    $|The workspace is at `/workspace`; `/work` is the same directory. When you
+    $|exit, MoonHarbor removes any pre-existing `./executable`, runs
+    $|`./compile.sh`, and evaluates your freshly built `./executable` against the
+    $|hidden ProgramBench test suites.
+    $|
+  )
+}
+
+///|
+/// Locate the HuggingFace ProgramBench-Tests snapshot directory if `--blobs`
+/// wasn't explicitly supplied.
+async fn find_blob_root() -> String {
+  let home = @env.get_env_var("HOME").unwrap_or("")
+  let snaps = home +
+    "/.cache/huggingface/hub/datasets--programbench--ProgramBench-Tests/snapshots"
+  if @fs.exists(snaps) {
+    let entries = @fs.readdir(snaps, sort=true)
+    for e in entries {
+      if !e.has_prefix(".") {
+        return snaps + "/" + e
+      }
+    }
+  }
+  ""
+}
+
+///|
+async fn convert(
+  src : String,
+  blob_src : String,
+  dest : String,
+  id : String,
+  image : String,
+  language : String,
+  launcher : String,
+  verifier_py : String,
+) -> Unit {
+  let yaml = @fs.read_text(src + "/task.yaml")
+  let hashes = parse_hashes(yaml)
+  let tests_text = @fs.read_text(src + "/tests.json")
+  let branches = active_branches(tests_text)
+  guard !branches.is_empty() else { fail(id + ": no active test branches") }
+
+  @fs.mkdir(dest)
+  @fs.write_text(
+    dest + "/task.toml",
+    (
+      $|version = 1
+      $|image = "\{image}"
+      $|workdir = "/workspace"
+      $|platform = "linux/amd64"
+      $|memory_mb = 4096
+      $|cpus = 4
+      $|pids = 4096
+      $|
+    ),
+  )
+  @fs.write_text(dest + "/instruction.md", instruction(language))
+  @fs.write_text(dest + "/verify.sh", launcher)
+
+  // Tools marker so OpenSeek enables escalated mbtx execution for running
+  // ./executable and ./compile.sh inside the container.
+  let tools = dest + "/tools"
+  @fs.mkdir(tools)
+  @fs.write_text(tools + "/pb-run", "#!/bin/sh\nexec \"$@\"\n")
+  guard @process.run("chmod", ["+x", tools + "/pb-run"]).exit_code == 0 else {
+    fail("chmod pb-run failed")
+  }
+
+  let verifier = dest + "/verifier"
+  let blobs_dest = verifier + "/blobs"
+  @fs.mkdir(verifier)
+  @fs.mkdir(blobs_dest)
+  @fs.write_text(verifier + "/verify.py", verifier_py)
+  @fs.write_text(verifier + "/tests.json", tests_text)
+  let meta : Json = {
+    "instance_id": Json::string(id),
+    "eval_clean_hashes": Json::array(hashes.map(h => Json::string(h))),
+  }
+  @fs.write_text(verifier + "/meta.json", meta.stringify() + "\n")
+
+  let tests_dir = blob_src + "/" + id + "/tests"
+  for branch in branches {
+    let src_tar = tests_dir + "/" + branch + ".tar.gz"
+    guard @fs.exists(src_tar) else {
+      fail(
+        "\{id}: missing test blob \{src_tar} (run `programbench blob sync \{id}` first)",
+      )
+    }
+    let real_tar = @fs.realpath(src_tar)
+    guard @process.run("cp", [real_tar, blobs_dest + "/" + branch + ".tar.gz"]).exit_code ==
+      0 else {
+      fail("\{id}: failed copying blob \{branch}")
+    }
+  }
+}
+
+///|
+fn usage() -> String {
+  "moon run datasets/programbench/import.mbtx -- PB_TASKS [INSTANCE ...] [--blobs DIR] [--image-tag TAG] [--org ORG] [--language LANG] [--limit N] [--out DIR]"
+}
+
+///|
+async fn main {
+  let args = @env.args()
+  let ids : Array[String] = []
+  let mut source = ""
+  let mut blobs = ""
+  let mut out = ".moonharbor/programbench"
+  let mut image_tag = "moonbit-v1"
+  let mut org = "programbench"
+  let mut language = "moonbit"
+  let mut limit = -1
+  let mut i = 1
+  while i < args.length() {
+    let arg = args[i]
+    i += 1
+    match arg {
+      "--out"
+      | "--blobs"
+      | "--image-tag"
+      | "--org"
+      | "--language"
+      | "--limit" => {
+        guard i < args.length() else { fail("missing value for " + arg) }
+        let value = args[i]
+        i += 1
+        match arg {
+          "--out" => out = value
+          "--blobs" => blobs = value
+          "--image-tag" => image_tag = value
+          "--org" => org = value
+          "--language" => language = value
+          _ =>
+            limit = @string.parse_int(value) catch {
+              _ => fail("--limit expects a number")
+            }
+        }
+      }
+      "--help" | "-h" => {
+        println(usage())
+        return
+      }
+      _ if arg.has_prefix("-") => fail("unknown option " + arg)
+      _ if source == "" => source = arg
+      _ => ids.push(arg)
+    }
+  }
+  guard source != "" else { fail(usage()) }
+  let root = @fs.realpath(source)
+  let blob_root = if blobs != "" {
+    @fs.realpath(blobs)
+  } else {
+    find_blob_root()
+  }
+  guard blob_root != "" && @fs.exists(blob_root) else {
+    fail("could not find ProgramBench test blobs; pass --blobs DIR")
+  }
+  let available : Array[String] = []
+  for name in @fs.readdir(root, sort=true) {
+    if plain(name) &&
+      name.contains("__") &&
+      @fs.exists(root + "/" + name + "/task.yaml") {
+      available.push(name)
+    }
+  }
+  guard !available.is_empty() else {
+    fail(root + ": expected ProgramBench tasks directory")
+  }
+  for id in ids {
+    guard available.contains(id) else { fail("unknown instance " + id) }
+  }
+  let selected = available.filter(id => ids.is_empty() || ids.contains(id))
+  let selected = if limit >= 0 && limit < selected.length() {
+    selected[:limit].to_owned()
+  } else {
+    selected
+  }
+  guard !selected.is_empty() else { fail("no instances match") }
+
+  let parent = @path.Path(out).dirname().to_string()
+  @fs.mkdir(parent, recursive=true, allow_existing=true)
+  let base = @fs.realpath(parent)
+  guard !@fs.exists(out) && base != root && !base.has_prefix(root + "/") else {
+    fail("choose a new output directory outside the source tree")
+  }
+
+  let launcher = @fs.read_text("datasets/programbench/verify.sh")
+  let verifier_py = @fs.read_text("datasets/programbench/verify.py")
+  let tmp = @process.run(
+      "mktemp",
+      ["-d", base + "/.import.XXXXXXXX"],
+      stdout=Collect,
+    )
+    .stdout_text()
+    .trim()
+    .to_owned()
+  errdefer @fs.remove(tmp, recursive=true)
+  for id in selected {
+    let image = image_of(org, id, image_tag)
+    convert(
+      root + "/" + id,
+      blob_root,
+      tmp + "/" + id,
+      id,
+      image,
+      language,
+      launcher,
+      verifier_py,
+    )
+  }
+  @fs.rename(tmp, out, replace=false)
+  println("Imported \{selected.length()} ProgramBench instances")
+  println("Dataset: " + out)
+}

@@ -23,10 +23,25 @@ pub async fn checked(args : Array[String]) -> String {
 }
 
 ///|
-pub async fn resolve_image(image : String) -> String {
+/// With `platform` (such as linux/amd64), a local image for another platform
+/// does not count: the image is pulled for the requested one.
+pub async fn resolve_image(image : String, platform? : String) -> String {
   guard image != "" && !image.has_prefix("-") else { fail("invalid image") }
-  if docker(["image", "inspect", image]).0 != 0 {
-    checked(["pull", image]) |> ignore
+  let (code, found, _) = docker([
+    "image", "inspect", "--format", "{{.Os}}/{{.Architecture}}", image,
+  ])
+  match platform {
+    None =>
+      if code != 0 {
+        println("Pulling \{image} ...")
+        checked(["pull", image]) |> ignore
+      }
+    Some(p) =>
+      // Compare os/arch only; a variant such as arm64/v8 is not reported here.
+      if code != 0 || !p.has_prefix(found.trim().to_owned()) {
+        println("Pulling \{image} (\{p}) ...")
+        checked(["pull", "--platform", p, image]) |> ignore
+      }
   }
   checked(["image", "inspect", "--format", "{{.Id}}", image])
 }

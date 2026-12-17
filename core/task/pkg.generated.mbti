@@ -2,6 +2,7 @@
 package "moonharbor/platform/core/task"
 
 import {
+  "moonbitlang/core/debug",
   "moonbitlang/core/json",
 }
 
@@ -10,12 +11,23 @@ import {
 // Errors
 
 // Types and methods
+#derive(Eq, @debug.Debug, @json.ToJson)
+pub(all) struct Resources {
+  memory_mb : Int32
+  cpus : Double
+  pids : Int32
+}
+pub fn Resources::default() -> Self
+
 #derive(@json.ToJson)
 pub(all) struct Task {
   path : String
   instruction : String
   image : String
   compose : String
+  resources : Resources
+  workdir : String
+  platform : String
 }
 
 // Type aliases

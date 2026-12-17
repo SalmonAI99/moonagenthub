@@ -12,13 +12,15 @@ pub fn network_hint(String) -> String
 
 pub let relay_vars : Array[String]
 
-pub async fn resolve_image(String) -> String
+pub async fn resolve_image(String, platform? : String) -> String
 
 pub fn services_network(String) -> String
 
 pub async fn with_inference(String, String, Array[String], async (String) -> Int32, services? : String) -> Int32
 
 pub async fn[X] with_services(String, String, String, String, String, async (String) -> X) -> X
+
+pub async fn[X] with_workdir(String, String, String, platform? : String, async (String) -> X) -> X
 
 // Errors
 
