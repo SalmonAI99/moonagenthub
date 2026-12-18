@@ -19,7 +19,7 @@ A **job** combines tasks, agents and samples. A **trial** runs one agent on one 
         engine/runner/logs.mbt      Import completed stdout and stderr
       engine/runner/trial.mbt   Commit result.json and report status
   cmd/main/report.mbt           Render HTML, export rollouts, or start the results hub
-  cmd/main/upload.mbt           Package a job for the results registry and open a pull request
+  cmd/main/upload.mbt           Push trajectories to Hugging Face and open a pull request on the results registry
 ```
 
 ## Where code belongs
@@ -44,7 +44,7 @@ A **job** combines tasks, agents and samples. A **trial** runs one agent on one 
 | `exporters/jsonl/` | One result and its events per rollout line |
 | `exporters/atif/` | ATIF `trajectory.json` from an agent's reported events |
 | `viewer/terminal/` | `jobs`, `show` and `trace` on stored runs |
-| `viewer/web/` | Static single-file HTML reports (`view --static`). The interactive results hub is the separate `../moonbitlangBench` project |
+| `viewer/web/` | Static single-file HTML reports (`view --static`). The interactive results hub is the separate `moonharborhub` project (`MOONHARBOR_HUB_SRC`) |
 | `agents/`, `examples/`, `sdk/` | Standalone agents (including adapters for OpenSeek, Codex, Claude Code and Pi), runnable examples and optional SDK code |
 
 Keep `core/` independent of Docker, filesystem access, inference and presentation. The runner and viewers consume the same trial types. The JSONL exporter and terminal viewer share the same trajectory reader. `exporters/atif/` turns an agent's reported events into an ATIF `trajectory.json`, which the runner writes for every trial and `moonharbor atif` writes for older ones. `exporters/sft/` documents a planned format, not an available command.
