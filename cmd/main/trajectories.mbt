@@ -80,10 +80,15 @@ async fn hf_token(
 }
 
 ///|
+/// `hf_exe`, `curl_exe` and `token` (`Some(None)`: no token) let tests replace
+/// the tools and the token lookup.
 async fn push_trajectories(
   store : TrajectoryStore,
   dir : String,
   message : String,
+  hf_exe~ : String = "hf",
+  curl_exe~ : String = "curl",
+  token? : String?,
 ) -> TrajectoryRefOut {
   match store {
     Dir(path) => {
@@ -97,7 +102,7 @@ async fn push_trajectories(
     }
     HuggingFace(id) => {
       let (code, _, err) = @process.collect_output(
-        "hf",
+        hf_exe,
         hf_upload_args(id, dir, message),
       )
       guard code == 0 else {
@@ -106,12 +111,16 @@ async fn push_trajectories(
         )
       }
       let url = "https://huggingface.co/api/datasets/\{id}/revision/main"
-      let token = hf_token(
-        @env.get_env_var("HF_TOKEN"),
-        @env.get_env_var("HF_TOKEN_PATH"),
-        @env.get_env_var("HF_HOME"),
-        @env.get_env_var("HOME"),
-      )
+      let token = match token {
+        Some(t) => t
+        None =>
+          hf_token(
+            @env.get_env_var("HF_TOKEN"),
+            @env.get_env_var("HF_TOKEN_PATH"),
+            @env.get_env_var("HF_HOME"),
+            @env.get_env_var("HOME"),
+          )
+      }
       // The header goes through a private file so the token never appears in
       // the process list.
       let (code, out, err) = match token {
@@ -123,14 +132,14 @@ async fn push_trajectories(
             fail("chmod of the header file failed")
           }
           @fs.write_file(tmp + "/header", "Authorization: Bearer \{t}\n")
-          @process.collect_output("curl", [
+          @process.collect_output(curl_exe, [
             "-fsS",
             "-H",
             "@" + tmp + "/header",
             url,
           ])
         }
-        None => @process.collect_output("curl", ["-fsS", url])
+        None => @process.collect_output(curl_exe, ["-fsS", url])
       }
       guard code == 0 else {
         fail(

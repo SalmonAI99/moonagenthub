@@ -377,3 +377,86 @@ async test "leftovers in the checkout are cleaned" {
   let shown = sh(bare, ["show", "upload/\{id}:runs/\{id}/run.json"])
   assert_true(shown.contains("\"version\""))
 }
+
+///|
+async test "forwarded secret values are redacted" {
+  let root = @fs.tmpdir(prefix="mh-upload-")
+  defer @fs.rmdir(root, recursive=true)
+  let key = "sk-test-0123456789abcdef"
+  let hf = "hf_fakeTokenValue42"
+  let job = fixture(root, "x/swe-agi-v4", ["moonharbor-openseek:0.9.2"], model=key)
+  let t = job + "/trials/t1"
+  @fs.write_file(t + "/trajectory.json", "{\"env\":\"\{key} \{hf} short\"}")
+  @fs.write_file(t + "/instruction.md", "use \{key}\n")
+  @fs.write_file(
+    t + "/tests.json",
+    "{\"version\":1,\"tests\":[{\"suite\":\"s\",\"name\":\"n\",\"status\":\"failed\",\"message\":\"\{hf}\"}]}",
+  )
+  let r = read(t + "/result.json").replace_all(old="\"error\":\"", new="\"error\":\"\{key} ")
+  @fs.write_file(t + "/result.json", r)
+  let runs = package_job(job, root + "/staging", secrets=[
+    ("OPENAI_API_KEY", key),
+    ("HF_TOKEN", hf),
+    ("SHORT", "short"),
+  ])
+  let id = runs[0].run_id
+  let run = "\{root}/staging/data/runs/\{id}"
+  let files = [
+    read(run + "/run.json"),
+    read(run + "/trials/t1/result.json"),
+    read(run + "/trials/t1/tests.json"),
+    read(run + "/trials/t1/instruction.md"),
+    read("\{root}/staging/trajectories/runs/\{id}/trials/t1/trajectory.json"),
+  ]
+  for f in files {
+    assert_false(f.contains(key))
+    assert_false(f.contains(hf))
+  }
+  assert_true(files[0].contains("<redacted:OPENAI_API_KEY>"))
+  assert_true(files[1].contains("<redacted:OPENAI_API_KEY>"))
+  assert_true(files[2].contains("<redacted:HF_TOKEN>"))
+  assert_true(files[3].contains("use <redacted:OPENAI_API_KEY>"))
+  // Values under 8 characters are left alone.
+  assert_true(files[4].contains("<redacted:HF_TOKEN> short"))
+}
+
+///|
+async test "trial files over 1 MiB refused" {
+  for name in ["instruction.md", "tests.json", "result.json"] {
+    let root = @fs.tmpdir(prefix="mh-upload-")
+    defer @fs.rmdir(root, recursive=true)
+    let job = fixture(root, "x/swe-agi-v4", ["moonharbor-openseek:0.9.2"])
+    let t = job + "/trials/t1"
+    let big = String::make(1024 * 1024 + 1, 'a')
+    match name {
+      "instruction.md" => @fs.write_file(t + "/instruction.md", big)
+      "tests.json" =>
+        @fs.write_file(
+          t + "/tests.json",
+          "{\"version\":1,\"tests\":[{\"suite\":\"s\",\"name\":\"n\",\"status\":\"failed\",\"message\":\"\{big}\"}]}",
+        )
+      _ => {
+        let r = read(t + "/result.json").replace_all(
+          old="\"error\":\"",
+          new="\"error\":\"\{big}",
+        )
+        @fs.write_file(t + "/result.json", r)
+      }
+    }
+    let r = Ok(package_job(job, root + "/staging", secrets=[])) catch {
+      e => Err(e.to_string())
+    }
+    let e = err_text(r)
+    assert_true(e.contains("t1/\{name} is over 1 MiB"), msg=e)
+  }
+  // Exactly 1 MiB is accepted.
+  let root = @fs.tmpdir(prefix="mh-upload-")
+  defer @fs.rmdir(root, recursive=true)
+  let job = fixture(root, "x/swe-agi-v4", ["moonharbor-openseek:0.9.2"])
+  @fs.write_file(
+    job + "/trials/t1/instruction.md",
+    String::make(1024 * 1024, 'a'),
+  )
+  package_job(job, root + "/staging", secrets=[]) |> ignore
+  assert_eq(utf8_length("aé€😀"), 1 + 2 + 3 + 4)
+}

@@ -77,3 +77,109 @@ async test "dir store accepts a second push" {
   assert_true(@fs.exists(root + "/store/runs/r1/trials/t1/trajectory.json"))
   assert_true(@fs.exists(root + "/store/runs/r2/trials/t2/trajectory.json"))
 }
+
+///|
+/// Fake `hf` and `curl` that record their arguments (and, for curl, the
+/// header file it was handed) under `root`.
+async fn fake_tools(root : String, hf_code : Int32) -> (String, String) {
+  let hf = root + "/bin/hf"
+  let curl = root + "/bin/curl"
+  @fs.mkdir(root + "/bin", recursive=true)
+  @fs.write_file(
+    hf,
+    "#!/bin/sh\nprintf '%s\\n' \"$@\" > '\{root}/hf.args'\nexit \{hf_code}\n",
+  )
+  @fs.write_file(
+    curl,
+    (
+      $|#!/bin/sh
+      $|printf '%s\{"\\n"}' "$@" > '\{root}/curl.args'
+      $|prev=
+      $|for a in "$@"; do
+      $|  if [ "$prev" = "-H" ]; then
+      $|    case "$a" in @*) cat "${a#@}" > '\{root}/curl.header';; esac
+      $|  fi
+      $|  prev="$a"
+      $|done
+      $|echo '{"sha":"0123456789abcdef0123456789abcdef01234567"}'
+    ),
+  )
+  guard @process.run("chmod", ["755", hf, curl]) == 0 else {
+    fail("chmod failed")
+  }
+  (hf, curl)
+}
+
+///|
+async test "hugging face store with a token" {
+  let root = @fs.tmpdir(prefix="mh-hf-")
+  defer @fs.rmdir(root, recursive=true)
+  let (hf, curl) = fake_tools(root, 0)
+  @fs.mkdir(root + "/src/runs/r/trials/t1", recursive=true)
+  let token = "hf_secretTokenValue123"
+  let r = push_trajectories(
+    HuggingFace("o/ds"),
+    root + "/src",
+    "Add trajectories",
+    hf_exe=hf,
+    curl_exe=curl,
+    token=Some(token),
+  )
+  assert_eq(r.dataset, "o/ds")
+  assert_eq(r.revision, "0123456789abcdef0123456789abcdef01234567")
+  let hf_args = read(root + "/hf.args")
+  assert_eq(
+    hf_args,
+    "upload\no/ds\n\{root}/src\n.\n--repo-type\ndataset\n--commit-message\nAdd trajectories\n",
+  )
+  let curl_args = read(root + "/curl.args")
+  assert_true(curl_args.contains("-H\n@"))
+  assert_true(
+    curl_args.contains("https://huggingface.co/api/datasets/o/ds/revision/main"),
+  )
+  assert_eq(read(root + "/curl.header"), "Authorization: Bearer \{token}\n")
+  // The token is only in the private header file, never in argv.
+  assert_false(curl_args.contains(token))
+  assert_false(hf_args.contains(token))
+}
+
+///|
+async test "hugging face store without a token" {
+  let root = @fs.tmpdir(prefix="mh-hf-")
+  defer @fs.rmdir(root, recursive=true)
+  let (hf, curl) = fake_tools(root, 0)
+  @fs.mkdir(root + "/src", recursive=true)
+  let r = push_trajectories(
+    HuggingFace("o/ds"),
+    root + "/src",
+    "m",
+    hf_exe=hf,
+    curl_exe=curl,
+    token=None,
+  )
+  assert_eq(r.revision, "0123456789abcdef0123456789abcdef01234567")
+  assert_false(read(root + "/curl.args").contains("-H"))
+  assert_false(@fs.exists(root + "/curl.header"))
+}
+
+///|
+async test "hugging face upload failure" {
+  let root = @fs.tmpdir(prefix="mh-hf-")
+  defer @fs.rmdir(root, recursive=true)
+  let (hf, curl) = fake_tools(root, 1)
+  @fs.mkdir(root + "/src", recursive=true)
+  let r = Ok(
+    push_trajectories(
+      HuggingFace("o/ds"),
+      root + "/src",
+      "m",
+      hf_exe=hf,
+      curl_exe=curl,
+      token=None,
+    ),
+  ) catch {
+    e => Err(e.to_string())
+  }
+  assert_true(r is Err(e) && e.contains("hf upload to o/ds failed"))
+  assert_false(@fs.exists(root + "/curl.args"))
+}

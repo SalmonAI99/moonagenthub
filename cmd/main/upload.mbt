@@ -3,8 +3,50 @@
 let default_registry = "git@github.com:SalmonAI99/moonharborhub-submissions.git"
 
 ///|
-/// Registry checks reject larger files (see the hub's `check`).
+/// Trajectories larger than this are not stored.
 let max_upload_bytes : Int32 = 8 * 1024 * 1024
+
+///|
+/// The registry's `check` rejects trial files (result.json, tests.json,
+/// instruction.md) larger than this.
+let max_trial_file_bytes : Int32 = 1024 * 1024
+
+///|
+/// Size of `s` encoded as UTF-8.
+fn utf8_length(s : String) -> Int32 {
+  let mut n = 0
+  for c in s {
+    let code = c.to_int()
+    n += if code < 0x80 {
+      1
+    } else if code < 0x800 {
+      2
+    } else if code < 0x10000 {
+      3
+    } else {
+      4
+    }
+  }
+  n
+}
+
+///|
+/// Secret values shorter than this are not redacted (too likely to match
+/// ordinary text).
+let min_secret_length : Int32 = 8
+
+///|
+/// Replace every occurrence of each secret value with `<redacted:NAME>`.
+fn redact(text : String, secrets : Array[(String, String)]) -> String {
+  let mut out = text
+  for entry in secrets {
+    let (name, value) = entry
+    if value.length() >= min_secret_length {
+      out = out.replace_all(old=value, new="<redacted:\{name}>")
+    }
+  }
+  out
+}
 
 ///|
 fn slugify(text : String) -> String {
@@ -155,6 +197,7 @@ async fn package_job(
   staging : String,
   benchmark? : String,
   only_agent? : String,
+  secrets? : Array[(String, String)],
 ) -> Array[PackagedRun] {
   let meta = @json.parse(read(job + "/job.json"))
   guard meta is { "version": 1, "config": config, .. } else {
@@ -201,6 +244,28 @@ async fn package_job(
   let created = match job_name.find("-") {
     Some(i) => @string.parse_int64(job_name[:i]) catch { _ => 0L }
     None => 0L
+  }
+  // Values of forwarded variables (and the Hugging Face token) in this
+  // environment are redacted from every packaged file. Tests pass `secrets`.
+  let secrets = match secrets {
+    Some(s) => s
+    None => {
+      let names = ["HF_TOKEN"]
+      if get("forward") is Array(fwd) {
+        for f in fwd {
+          if f is String(n) && !names.contains(n) {
+            names.push(n)
+          }
+        }
+      }
+      let out = []
+      for n in names {
+        if @env.get_env_var(n) is Some(v) {
+          out.push((n, v))
+        }
+      }
+      out
+    }
   }
   let home = match @env.get_env_var("HOME") {
     Some(h) if h.length() > 1 => Some(h)
@@ -285,16 +350,25 @@ async fn package_job(
     }
     // Task paths and the home folder are local details; the registry is public.
     let scrub = (s : String) => {
-      scrub_home(s.replace_all(old=trial.task, new=task))
+      scrub_home(redact(s, secrets).replace_all(old=trial.task, new=task))
     }
-    @fs.write_file(
-      dst + "/result.json",
+    // Refuse files the registry check would reject, before anything is pushed.
+    let write_trial_file = async fn(name : String, body : String) {
+      guard utf8_length(body) <= max_trial_file_bytes else {
+        fail(
+          "\{id}/\{name} is over 1 MiB; the registry rejects it. Shorten it and retry.",
+        )
+      }
+      @fs.write_file(dst + "/" + name, body)
+    }
+    write_trial_file(
+      "result.json",
       scrub(ToJson::to_json({ ..trial, task, }).stringify()),
     )
     for name in ["tests.json", "instruction.md"] {
       let path = src + "/" + name
       guard @fs.can_read(path) else { continue }
-      @fs.write_file(dst + "/" + name, scrub(read(path)))
+      write_trial_file(name, scrub(read(path)))
     }
     let tpath = src + "/trajectory.json"
     if @fs.can_read(tpath) {
@@ -340,7 +414,7 @@ async fn package_job(
     }
     @fs.write_file(
       "\{staging}/data/runs/\{run.run_id}/run.json",
-      scrub_home(doc.stringify(indent=2) + "\n"),
+      scrub_home(redact(doc.stringify(indent=2) + "\n", secrets)),
     )
     out.push(run)
   }

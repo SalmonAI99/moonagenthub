@@ -274,7 +274,7 @@ Each task uses upstream's prebuilt `docker_image` (amd64, emulated on Apple Sili
 
 ## Results hub: view and upload
 
-The [MoonHarbor Hub](https://github.com/SalmonAI99/moonharborhub) is a MoonBit site generator. It builds a static site with leaderboards per benchmark, run-against-run comparisons, scores by agent, model or agent environment, efficiency, task difficulty and each trial's tests and trajectory. The public site is published at https://salmonai99.github.io/moonharborhub/. The same generator runs locally with `view`.
+The [MoonHarbor Hub](https://github.com/SalmonAI99/moonharborhub) is a MoonBit site generator. It builds a static site with leaderboards per benchmark (partial runs are shown unranked), agent pages, run and trial pages with each trial's tests and trajectory, and a blog. The public site is published at https://salmonai99.github.io/moonharborhub/. The same generator runs locally with `view`.
 
 Three repositories are involved:
 
@@ -303,12 +303,12 @@ Only five benchmarks count. `upload` maps the job's dataset folder to one of the
 
 `view` needs the hub source at `MOONHARBOR_HUB_SRC` (default `../moonharborhub`). It builds the hub once with `moon build --release`, stages your jobs in `.moonharbor/view/stage`, generates the site in `.moonharbor/view/site`, serves it, and rebuilds every 5 seconds while trials finish. Jobs on other datasets and baseline-only jobs (`oracle`, `nop`) are skipped. `view <job> --static` writes the single-file `index.html` report instead, works for any job and needs no hub checkout.
 
-`upload` publishes one run per agent. Options: `--benchmark <id>`, `--agent <name>` (one agent only), `--registry <git-url>`, `--trajectories <store>` and `--dry-run`. Before anything is pushed it refuses jobs on unknown datasets, jobs with only `oracle` or `nop` (baselines are not uploaded), benchmarks missing from the registry and run IDs that already exist. Partial runs (not every task finished) are uploaded but stay unranked on the leaderboards.
+`upload` publishes one run per agent. Options: `--benchmark <id>`, `--agent <name>` (one agent only), `--registry <git-url>`, `--trajectories <store>` and `--dry-run`. Before anything is pushed it refuses jobs on unknown datasets, jobs with only `oracle` or `nop` (baselines are not uploaded), benchmarks missing from the registry, run IDs that already exist and trial files (`result.json`, `tests.json`, `instruction.md`) over 1 MiB. Partial runs (not every task finished) are uploaded but stay unranked on the leaderboards.
 
-- Trajectories go first. Each trial's `trajectory.json` (at most 8 MiB) is uploaded to the trajectory store, by default the dataset `SalmonAI99/moonharborhub-trajectories`. Override it with `--trajectories` or `MOONHARBOR_TRAJECTORIES`; a value of `/`, `.` or `file:<dir>` is a local directory. Real uploads need the `hf` CLI, signed in with `hf auth login` or with `HF_TOKEN` set.
+- Trajectories go first. Each trial's `trajectory.json` (at most 8 MiB) is uploaded to the trajectory store, by default the dataset `SalmonAI99/moonharborhub-trajectories`. Override it with `--trajectories` or `MOONHARBOR_TRAJECTORIES`; a value starting with `/` or `.`, or `file:<dir>`, is a local directory. Real uploads need the `hf` CLI, signed in with `hf auth login` or with `HF_TOKEN` set.
 - Then the pull request. It adds `runs/<job>-<agent>/` with `run.json` and each finished trial's `result.json`, `tests.json` and `instruction.md`, and goes to https://github.com/SalmonAI99/moonharborhub-submissions (override with `--registry` or `MOONHARBOR_REGISTRY`). `run.json` records the agent environment (samples, steps, timeout, network mode, concurrency, the names but never the values of forwarded variables, the dataset folder and the agent image digest) and where the trajectories are stored. A new agent gets a stub `README.md` to fill in during review.
 
-Workspaces, raw agent output, `trajectory.jsonl` and unfinished trials are never uploaded. Task paths and your home folder are replaced in what is uploaded. Review `<job>/upload` with `--dry-run` first: trajectories can still contain anything the agent printed.
+Workspaces, raw agent output, `trajectory.jsonl` and unfinished trials are never uploaded. Task paths and your home folder are replaced in what is uploaded, and the values of forwarded variables and `HF_TOKEN` (8 characters or longer) found in the files become `<redacted:NAME>`. Review `<job>/upload` with `--dry-run` first: other secrets the agent printed are not detected.
 
 The registry is checked out in `MOONHARBOR_REGISTRY_DIR` (default `.moonharbor/registry`). `upload` commits on `upload/<run>`, pushes it, then runs `gh pr create`. If you cannot push to the registry, it pushes to your `gh` fork instead. Without `gh`, or with a non-GitHub URL, it prints the branch to open a pull request from. Once the pull request is merged, the public site shows the run at its next build.
 

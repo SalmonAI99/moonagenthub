@@ -2,6 +2,7 @@
 package "moonharbor/platform/cmd/main"
 
 import {
+  "moonbitlang/core/debug",
   "moonbitlang/core/json",
 }
 
@@ -10,8 +11,16 @@ import {
 // Errors
 
 // Types and methods
+#derive(Eq, @debug.Debug)
+type PackagedRun
+
 #derive(@json.FromJson, @json.ToJson)
 type Release
+
+type TrajectoryRefOut
+
+#derive(Eq, @debug.Debug)
+type TrajectoryStore
 
 // Type aliases
 

@@ -91,6 +91,11 @@ async fn stage_view(
         []
       }
     }
+    // Local trajectories are served from `<stage>/trajectories`.
+    stamp_trajectories(stage + "/data", runs, {
+      dataset: "local",
+      revision: "local",
+    })
     n += runs.length()
   }
   n
