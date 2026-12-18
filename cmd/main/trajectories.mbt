@@ -7,7 +7,7 @@ enum TrajectoryStore {
 }
 
 ///|
-let default_trajectory_dataset = "SalmonAI99/moonharborhub-trajectories"
+let default_trajectory_dataset = "thomasiloveyousomuch/moonbitlangbench2.0"
 
 ///|
 struct TrajectoryRefOut {

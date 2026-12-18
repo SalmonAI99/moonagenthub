@@ -282,7 +282,7 @@ Three repositories are involved:
 |---|---|
 | `SalmonAI99/moonharborhub` | The hub source and the published site |
 | `SalmonAI99/moonharborhub-submissions` | Run metadata, results, benchmarks and agent descriptions, added by pull request |
-| `SalmonAI99/moonharborhub-trajectories` (Hugging Face dataset) | Each trial's `trajectory.json` |
+| `thomasiloveyousomuch/moonbitlangbench2.0` (Hugging Face dataset) | Each trial's `trajectory.json` |
 
 Only five benchmarks count. `upload` maps the job's dataset folder to one of them (override with `--benchmark`):
 
@@ -305,7 +305,7 @@ Only five benchmarks count. `upload` maps the job's dataset folder to one of the
 
 `upload` publishes one run per agent. Options: `--benchmark <id>`, `--agent <name>` (one agent only), `--registry <git-url>`, `--trajectories <store>` and `--dry-run`. Before anything is pushed it refuses jobs on unknown datasets, jobs with only `oracle` or `nop` (baselines are not uploaded), benchmarks missing from the registry, run IDs that already exist and trial files (`result.json`, `tests.json`, `instruction.md`) over 1 MiB. Partial runs (not every task finished) are uploaded but stay unranked on the leaderboards.
 
-- Trajectories go first. Each trial's `trajectory.json` (at most 8 MiB) is uploaded to the trajectory store, by default the dataset `SalmonAI99/moonharborhub-trajectories`. Override it with `--trajectories` or `MOONHARBOR_TRAJECTORIES`; a value starting with `/` or `.`, or `file:<dir>`, is a local directory. Real uploads need the `hf` CLI, signed in with `hf auth login` or with `HF_TOKEN` set.
+- Trajectories go first. Each trial's `trajectory.json` (at most 8 MiB) is uploaded to the trajectory store, by default the dataset `thomasiloveyousomuch/moonbitlangbench2.0`. Override it with `--trajectories` or `MOONHARBOR_TRAJECTORIES`; a value starting with `/` or `.`, or `file:<dir>`, is a local directory. Real uploads need the `hf` CLI, signed in with `hf auth login` or with `HF_TOKEN` set.
 - Then the pull request. It adds `runs/<job>-<agent>/` with `run.json` and each finished trial's `result.json`, `tests.json` and `instruction.md`, and goes to https://github.com/SalmonAI99/moonharborhub-submissions (override with `--registry` or `MOONHARBOR_REGISTRY`). `run.json` records the agent environment (samples, steps, timeout, network mode, concurrency, the names but never the values of forwarded variables, the dataset folder and the agent image digest) and where the trajectories are stored. A new agent gets a stub `README.md` to fill in during review.
 
 Workspaces, raw agent output, `trajectory.jsonl` and unfinished trials are never uploaded. Task paths and your home folder are replaced in what is uploaded, and the values of forwarded variables and `HF_TOKEN` (8 characters or longer) found in the files become `<redacted:NAME>`. Review `<job>/upload` with `--dry-run` first: other secrets the agent printed are not detected.

@@ -2,7 +2,7 @@
 test "trajectory store choice" {
   assert_eq(
     trajectory_store(None),
-    HuggingFace("SalmonAI99/moonharborhub-trajectories"),
+    HuggingFace("thomasiloveyousomuch/moonbitlangbench2.0"),
   )
   assert_eq(trajectory_store(Some("/tmp/x")), Dir("/tmp/x"))
   assert_eq(trajectory_store(Some("./x")), Dir("./x"))
@@ -10,7 +10,7 @@ test "trajectory store choice" {
   assert_eq(trajectory_store(Some("o/n")), HuggingFace("o/n"))
   assert_eq(
     trajectory_store(Some("")),
-    HuggingFace("SalmonAI99/moonharborhub-trajectories"),
+    HuggingFace("thomasiloveyousomuch/moonbitlangbench2.0"),
   )
 }
 

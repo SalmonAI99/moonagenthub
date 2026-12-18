@@ -159,7 +159,7 @@ let app : @admiral.CliApp = {
           ),
           @admiral.string(
             "trajectories",
-            description="Trajectory store: Hugging Face dataset or local folder (default: MOONHARBOR_TRAJECTORIES or SalmonAI99/moonharborhub-trajectories)",
+            description="Trajectory store: Hugging Face dataset or local folder (default: MOONHARBOR_TRAJECTORIES or thomasiloveyousomuch/moonbitlangbench2.0)",
           ),
           @admiral.bool(
             "dry-run",
