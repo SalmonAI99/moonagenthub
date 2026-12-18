@@ -8,6 +8,14 @@ pub async fn cleanup(String) -> Unit nocancel
 
 pub async fn docker(Array[String], input? : String) -> (Int32, String, String)
 
+pub fn exec_agent_mounts(String, String) -> Array[String]
+
+pub let exec_client : String
+
+pub let exec_dir : String
+
+pub fn exec_task_mounts(String) -> Array[String]
+
 pub fn network_hint(String) -> String
 
 pub let relay_vars : Array[String]
@@ -15,6 +23,10 @@ pub let relay_vars : Array[String]
 pub async fn resolve_image(String, platform? : String) -> String
 
 pub fn services_network(String) -> String
+
+pub async fn start_dispatcher(String) -> Unit
+
+pub async fn[X] with_exec(String, String, async (String) -> X) -> X
 
 pub async fn with_inference(String, String, Array[String], async (String) -> Int32, services? : String) -> Int32
 

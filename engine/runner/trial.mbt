@@ -86,6 +86,11 @@ async fn execute(
     @docker.with_workdir(id, task.image, task.workdir, platform=task.platform, volume => {
       start(cfg, task, agent, id, root, None, volume=(volume, task.workdir))
     })
+  } else if task.exec {
+    // Discovery rejects exec with compose or workdir.
+    @docker.with_exec(id, root, exec => {
+      start(cfg, task, agent, id, root, None, exec~)
+    })
   } else if task.compose == "" {
     start(cfg, task, agent, id, root, None)
   } else {
@@ -106,9 +111,11 @@ async fn start(
   root : String,
   services : String?,
   volume? : (String, String),
+  exec? : String,
 ) -> @trial.Outcome {
   let networks = match services {
     Some(network) => [network]
+    None if task.internet => ["bridge"]
     None => ["none"]
   }
   let { memory_mb, cpus, pids, } = task.resources
@@ -120,8 +127,12 @@ async fn start(
     cpus~,
     pids~,
     volume?,
+    image_user=task.image_user,
   )
   args.append(tools_mount(task))
+  if exec is Some(v) {
+    args.append(@docker.exec_task_mounts(v))
+  }
   if task.platform != "" {
     args.append(["--platform", task.platform])
   }
@@ -135,14 +146,21 @@ async fn start(
   ])
   defer @docker.cleanup(id)
   @docker.checked(args) |> ignore
+  if exec is Some(_) {
+    @docker.start_dispatcher(id)
+  }
   // The project as the agent finds it, if it is a git repository, for model.patch.
   let base = if volume is Some(_) { snapshot(id) } else { "" }
-  run_trial(() => invoke(cfg, task, agent, id, root, services, volume?), () => {
+  run_trial(() => invoke(cfg, task, agent, id, root, services, volume?, exec?), () => {
     // Before grading: verifiers may change the tree (reset tests, apply patches).
     if base != "" {
       save_patch(id, base, root)
     }
-    @submission.verify(id, task.path, root)
+    if task.verifier_image != "" {
+      separate_verify(task, id, root)
+    } else {
+      @submission.verify(id, task.path, root)
+    }
   })
 }
 

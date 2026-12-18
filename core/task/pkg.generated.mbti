@@ -28,6 +28,12 @@ pub(all) struct Task {
   resources : Resources
   workdir : String
   platform : String
+  image_user : Bool
+  internet : Bool
+  exec : Bool
+  verifier_image : String
+  artifacts : Array[String]
+  collect : String
 }
 
 // Type aliases

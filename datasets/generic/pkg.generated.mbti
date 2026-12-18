@@ -6,9 +6,13 @@ import {
 }
 
 // Values
+pub fn artifact_path(String) -> Bool
+
 pub fn compose_path(String) -> Bool
 
 pub async fn discover(String) -> Array[@task.Task]
+
+pub async fn flag(String, String) -> Bool
 
 pub async fn manifest(String, String) -> String
 
@@ -17,6 +21,8 @@ pub async fn optional(String, String) -> String?
 pub fn platform_name(String) -> Bool
 
 pub async fn resources(String) -> @task.Resources
+
+pub async fn strings(String, String) -> Array[String]
 
 pub fn workdir_path(String) -> Bool
 

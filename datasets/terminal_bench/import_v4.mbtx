@@ -1,0 +1,394 @@
+----
+import {
+  "moonbitlang/core/async/fs",
+  "moonbitlang/core/async/process",
+  "moonbitlang/core/env",
+  "moonbitlang/core/path",
+  "moonbitlang/core/string",
+}
+----
+
+///|
+/// Task names become directories, so allow only plain characters.
+fn plain(id : String) -> Bool {
+  id != "" &&
+  !id.has_prefix(".") &&
+  !id.has_prefix("-") &&
+  id.iter().all(c => c is ('A'..='Z' | 'a'..='z' | '0'..='9' | '_' | '.' | '-'))
+}
+
+///|
+/// What this importer reads from an upstream Terminal-Bench 4 task.toml.
+struct Upstream {
+  mut image : String
+  mut verifier_image : String
+  mut cpus : Int
+  mut memory_mb : Int
+  mut gpus : Int
+  mut internet : Bool
+  artifacts : Array[String]
+  collect : Array[String]
+  mut problem : String
+}
+
+///|
+/// A TOML basic string: `"..."` with `\"`, `\\`, `\n` and `\t` escapes.
+fn basic_string(raw : String) -> String? {
+  let raw = raw.trim()
+  guard raw.strip_prefix("\"") is Some(body) && body.strip_suffix("\"") is Some(body) else {
+    return None
+  }
+  let out = StringBuilder()
+  let mut escape = false
+  for c in body {
+    if escape {
+      match c {
+        'n' => out.write_char('\n')
+        't' => out.write_char('\t')
+        _ => out.write_char(c)
+      }
+      escape = false
+    } else if c == '\\' {
+      escape = true
+    } else {
+      out.write_char(c)
+    }
+  }
+  Some(out.to_string())
+}
+
+///|
+fn whole(raw : String) -> Int? {
+  let raw = raw.trim().to_owned()
+  let raw = match raw.split(".").next() {
+    Some(head) => head.to_owned()
+    None => raw
+  }
+  Some(@string.parse_int(raw)) catch {
+    _ => None
+  }
+}
+
+///|
+/// A line-based reading of the keys above, tracking `[section]` headers.
+/// Unsupported shapes (artifact tables, collect commands for services) are
+/// recorded as the task's problem, so the task is skipped, never guessed.
+fn read_upstream(text : String) -> Upstream {
+  let u : Upstream = {
+    image: "",
+    verifier_image: "",
+    cpus: 1,
+    memory_mb: 2048,
+    gpus: 0,
+    internet: true,
+    artifacts: [],
+    collect: [],
+    problem: "",
+  }
+  let mut section = ""
+  let mut in_artifacts = false
+  for line in text.split("\n") {
+    let line = line.trim().to_owned()
+    if line == "" || line.has_prefix("#") {
+      continue
+    }
+    if in_artifacts {
+      if line.has_prefix("]") {
+        in_artifacts = false
+        continue
+      }
+      match basic_string(line.trim_end(chars=",").to_owned()) {
+        Some(a) => u.artifacts.push(a)
+        None => u.problem = "artifacts other than plain paths"
+      }
+      continue
+    }
+    if line.has_prefix("[") {
+      section = line
+      continue
+    }
+    guard line.split("=").collect() is [key, ..] else { continue }
+    let key = key.trim().to_owned()
+    let value = match line.find("=") {
+      Some(i) => line[i + 1:].trim().to_owned()
+      None => ""
+    }
+    match (section, key) {
+      ("", "artifacts") =>
+        if value == "[]" {
+          ()
+        } else if value == "[" {
+          in_artifacts = true
+        } else if value.strip_prefix("[") is Some(rest) &&
+          rest.strip_suffix("]") is Some(rest) &&
+          !rest.contains("{") {
+          for item in rest.split(",") {
+            if item.trim() != "" {
+              match basic_string(item.to_owned()) {
+                Some(a) => u.artifacts.push(a)
+                None => u.problem = "artifacts other than plain paths"
+              }
+            }
+          }
+        } else {
+          u.problem = "artifacts other than plain paths"
+        }
+      ("[environment]", "docker_image") =>
+        u.image = basic_string(value).unwrap_or("")
+      ("[environment]", "cpus") => u.cpus = whole(value).unwrap_or(1)
+      ("[environment]", "memory_mb") =>
+        u.memory_mb = whole(value).unwrap_or(2048)
+      ("[environment]", "gpus") => u.gpus = whole(value).unwrap_or(0)
+      ("[environment]", "allow_internet") => u.internet = value == "true"
+      ("[verifier.environment]", "docker_image") =>
+        u.verifier_image = basic_string(value).unwrap_or("")
+      ("[verifier.environment]", "gpus") =>
+        if whole(value).unwrap_or(0) > 0 {
+          u.gpus = 1
+        }
+      ("[[verifier.collect]]", "service") =>
+        u.problem = "collect command in a sidecar service"
+      ("[[verifier.collect]]", "command") =>
+        match basic_string(value) {
+          Some(c) => u.collect.push(c)
+          None => u.problem = "unreadable collect command"
+        }
+      _ => ()
+    }
+  }
+  u
+}
+
+///|
+fn valid_image(image : String) -> Bool {
+  image != "" &&
+  !image.has_prefix("-") &&
+  image
+  .iter()
+  .all(c => {
+    c is ('A'..='Z' | 'a'..='z' | '0'..='9' | '.' | '_' | ':' | '/' | '@' | '-')
+  })
+}
+
+///|
+/// The working directory the image ends in: its last WORKDIR, or /.
+fn workdir_of(dockerfile : String) -> String {
+  let mut dir = "/"
+  for line in dockerfile.split("\n") {
+    if line.trim().strip_prefix("WORKDIR ") is Some(d) {
+      let d = d.trim().to_owned()
+      dir = if d.has_prefix("/") {
+        d
+      } else {
+        dir.trim_end(chars="/").to_owned() + "/" + d
+      }
+    }
+  }
+  dir
+}
+
+///|
+fn toml_quote(s : String) -> String {
+  let out = StringBuilder()
+  out.write_char('"')
+  for c in s {
+    match c {
+      '"' => out.write_string("\\\"")
+      '\\' => out.write_string("\\\\")
+      '\n' => out.write_string("\\n")
+      '\t' => out.write_string("\\t")
+      _ => out.write_char(c)
+    }
+  }
+  out.write_char('"')
+  out.to_string()
+}
+
+///|
+let delimiter = "MOONHARBOR_TB_EOF"
+
+///|
+/// The oracle: upstream's solution/ recreated at /solution in the task
+/// container, then solve.sh run with bash as upstream does.
+async fn solution(src : String) -> String {
+  let dir = src + "/solution"
+  let out = StringBuilder()
+  out.write_string(
+    "# Terminal-Bench oracle: upstream solution/ at /solution, then solve.sh.\n",
+  )
+  out.write_string("mkdir -p /solution\n")
+  for name in @fs.readdir(dir, sort=true) {
+    guard plain(name) &&
+      @fs.kind(dir + "/" + name, follow_symlink=false) is Regular else {
+      fail(dir + "/" + name + ": only plain files are supported")
+    }
+    let text = @fs.read_text(dir + "/" + name)
+    guard !text.split("\n").any(l => l == delimiter) else {
+      fail(dir + "/" + name + ": contains the heredoc delimiter")
+    }
+    let text = if text.has_suffix("\n") { text } else { text + "\n" }
+    out.write_string(
+      "cat > /solution/\{name} <<'\{delimiter}'\n\{text}\{delimiter}\n",
+    )
+  }
+  out.write_string("chmod +x /solution/*\nbash /solution/solve.sh\n")
+  out.to_string()
+}
+
+///|
+fn note(workdir : String) -> String {
+  (
+    $|
+    $|
+    $|## MoonHarbor execution
+    $|You work in your own container. The task's files are in \{workdir} (the
+    $|same files are also at /work); programs installed only in the task's own
+    $|environment are not available to you. When you exit, the files the task
+    $|asks for are copied to a separate environment and graded by hidden tests.
+  )
+}
+
+///|
+/// Why a task cannot be imported, or empty.
+async fn unsupported(src : String, u : Upstream, workdir : String) -> String {
+  if u.problem != "" {
+    u.problem
+  } else if !valid_image(u.image) || !valid_image(u.verifier_image) {
+    "missing environment or verifier image"
+  } else if u.gpus > 0 {
+    "needs a GPU"
+  } else if @fs.exists(src + "/environment/docker-compose.yaml") ||
+    @fs.exists(src + "/environment/docker-compose.yml") {
+    "uses Docker Compose"
+  } else if u.artifacts.is_empty() {
+    "no artifacts to grade"
+  } else if workdir == "/" || workdir == "/tmp" || workdir == "/work" {
+    "image working directory \{workdir}"
+  } else if u.collect.length() > 1 {
+    "more than one collect command"
+  } else {
+    ""
+  }
+}
+
+///|
+async fn convert(src : String, dest : String, launcher : String) -> String {
+  let u = read_upstream(@fs.read_text(src + "/task.toml"))
+  let workdir = workdir_of(@fs.read_text(src + "/environment/Dockerfile"))
+  let problem = unsupported(src, u, workdir)
+  if problem != "" {
+    return problem
+  }
+  let artifacts = u.artifacts.map(toml_quote).join(", ")
+  let collect = match u.collect {
+    [c] => "collect = \{toml_quote(c)}\n"
+    _ => ""
+  }
+  @fs.mkdir(dest)
+  @fs.write_text(
+    dest + "/task.toml",
+    (
+      $|version = 1
+      $|image = "\{u.image}"
+      $|verifier_image = "\{u.verifier_image}"
+      $|# Upstream images are amd64 only; other hosts emulate them.
+      $|platform = "linux/amd64"
+      $|user = "image"
+      $|network = "\{if u.internet { "internet" } else { "none" }}"
+      $|# Agents share the project directory with the task container.
+      $|workdir = "\{workdir}"
+      $|artifacts = [\{artifacts}]
+      $|\{collect}memory_mb = \{u.memory_mb}
+      $|cpus = \{u.cpus}
+      $|pids = 4096
+      $|
+    ),
+  )
+  @fs.write_text(
+    dest + "/instruction.md",
+    @fs.read_text(src + "/instruction.md").trim_end(chars=" \n\t\r").to_owned() +
+    note(workdir) +
+    "\n",
+  )
+  @fs.write_text(dest + "/solution.sh", solution(src))
+  @fs.write_text(dest + "/verify.sh", launcher)
+  ""
+}
+
+///|
+fn usage() -> String {
+  "moon run datasets/terminal_bench/import_v4.mbtx -- TERMINAL_BENCH_4_DIR [TASK ...] [--out DIR]"
+}
+
+///|
+async fn main {
+  let args = @env.args()
+  let ids : Array[String] = []
+  let mut source = ""
+  let mut out = ".moonharbor/terminal-bench-4"
+  let mut i = 1
+  while i < args.length() {
+    let arg = args[i]
+    i += 1
+    match arg {
+      "--out" => {
+        guard i < args.length() else { fail("missing value for --out") }
+        out = args[i]
+        i += 1
+      }
+      "--help" | "-h" => {
+        println(usage())
+        return
+      }
+      _ if arg.has_prefix("-") => fail("unknown option " + arg)
+      _ if source == "" => source = arg
+      _ => ids.push(arg)
+    }
+  }
+  guard source != "" else { fail(usage()) }
+  let root = @fs.realpath(source)
+  let available = []
+  for name in @fs.readdir(root, sort=true) {
+    if plain(name) &&
+      @fs.kind(root + "/" + name) is Directory &&
+      @fs.exists(root + "/" + name + "/task.toml") {
+      available.push(name)
+    }
+  }
+  guard !available.is_empty() else {
+    fail(root + ": expected a Terminal-Bench 4 dataset directory")
+  }
+  for id in ids {
+    guard available.contains(id) else { fail("unknown task " + id) }
+  }
+  let selected = available.filter(id => ids.is_empty() || ids.contains(id))
+  let parent = @path.Path(out).dirname().to_string()
+  @fs.mkdir(parent, recursive=true, allow_existing=true)
+  let base = @fs.realpath(parent)
+  guard !@fs.exists(out) && base != root && !base.has_prefix(root + "/") else {
+    fail("choose a new output directory outside the source tree")
+  }
+  let launcher = @fs.read_text("datasets/terminal_bench/verify_v4.sh")
+  let tmp = @process.run(
+      "mktemp",
+      ["-d", base + "/.import.XXXXXXXX"],
+      stdout=Collect,
+    )
+    .stdout_text()
+    .trim()
+    .to_owned()
+  errdefer @fs.remove(tmp, recursive=true)
+  let mut count = 0
+  for id in selected {
+    let problem = convert(root + "/" + id, tmp + "/" + id, launcher)
+    if problem == "" {
+      count += 1
+    } else {
+      println("skipped \{id}: \{problem}")
+    }
+  }
+  guard count > 0 else { fail("no task could be imported") }
+  @fs.rename(tmp, out, replace=false)
+  println("Imported \{count} tasks")
+  println("Dataset: " + out)
+}

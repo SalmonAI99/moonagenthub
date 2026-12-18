@@ -16,6 +16,25 @@ pub(all) struct Task {
   /// Docker platform of the task image (such as `linux/amd64`), or empty for
   /// the host's. Only the task container uses it; agents run natively.
   platform : String
+  /// `user = "image"`: run the task container as the image's own user (often
+  /// root) with Docker's default capabilities and the image's working
+  /// directory, instead of the workspace owner with no capabilities.
+  image_user : Bool
+  /// `network = "internet"`: the task container gets Docker's bridge network.
+  /// Agent containers keep their own network settings.
+  internet : Bool
+  /// `exec = true`: Docker agents get `/moonharbor/tools/task-exec`, which runs
+  /// a command in the task container (see environment/docker/exec.mbt).
+  exec : Bool
+  /// `verifier_image`: grade in a fresh container from this image (resolved
+  /// ID) instead of the task container, or empty. See `artifacts`.
+  verifier_image : String
+  /// Absolute paths copied from the task container into the verifier
+  /// container, at the same paths, before `verify.sh` runs there.
+  artifacts : Array[String]
+  /// Shell command run in the task container after the agent exits and
+  /// before the artifacts are copied (for example to write a diff), or empty.
+  collect : String
 }
 
 ///|

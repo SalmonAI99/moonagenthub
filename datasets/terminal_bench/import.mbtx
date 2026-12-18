@@ -1,0 +1,264 @@
+----
+import {
+  "moonbitlang/core/async/fs",
+  "moonbitlang/core/async/process",
+  "moonbitlang/core/env",
+  "moonbitlang/core/path",
+  "moonbitlang/core/string",
+}
+----
+
+///|
+/// Task names become directories, so allow only plain characters.
+fn plain(id : String) -> Bool {
+  id != "" &&
+  !id.has_prefix(".") &&
+  !id.has_prefix("-") &&
+  id.iter().all(c => c is ('A'..='Z' | 'a'..='z' | '0'..='9' | '_' | '.' | '-'))
+}
+
+///|
+/// The raw value of the first `key = value` line in upstream's task.toml.
+fn toml_raw(text : String, key : String) -> String? {
+  for line in text.split("\n") {
+    if line.trim().strip_prefix(key) is Some(rest) &&
+      rest.trim().strip_prefix("=") is Some(value) {
+      return Some(value.trim().to_owned())
+    }
+  }
+  None
+}
+
+///|
+fn toml_string(text : String, key : String) -> String? {
+  guard toml_raw(text, key) is Some(v) &&
+    v.strip_prefix("\"") is Some(v) &&
+    v.strip_suffix("\"") is Some(v) else {
+    return None
+  }
+  Some(v.to_owned())
+}
+
+///|
+/// A whole number of upstream's (integers or floats such as `2048.0`).
+fn toml_int(text : String, key : String, default : Int) -> Int {
+  guard toml_raw(text, key) is Some(v) else { return default }
+  let v = match v.split(".").next() {
+    Some(head) => head.to_owned()
+    None => v
+  }
+  @string.parse_int(v) catch {
+    _ => default
+  }
+}
+
+///|
+fn valid_image(image : String) -> Bool {
+  image != "" &&
+  !image.has_prefix("-") &&
+  image
+  .iter()
+  .all(c => {
+    c is ('A'..='Z' | 'a'..='z' | '0'..='9' | '.' | '_' | ':' | '/' | '@' | '-')
+  })
+}
+
+///|
+/// The working directory the image ends in: its last WORKDIR, or /.
+fn workdir_of(dockerfile : String) -> String {
+  let mut dir = "/"
+  for line in dockerfile.split("\n") {
+    if line.trim().strip_prefix("WORKDIR ") is Some(d) {
+      let d = d.trim().to_owned()
+      dir = if d.has_prefix("/") { d } else { dir.trim_end(chars="/").to_owned() + "/" + d }
+    }
+  }
+  dir
+}
+
+///|
+let delimiter = "MOONHARBOR_TB_EOF"
+
+///|
+/// The oracle: upstream's solution/ recreated at /solution in the task
+/// container, then solve.sh run with bash as upstream does. MoonHarbor pipes
+/// this to /bin/sh in the task container's working directory.
+async fn solution(src : String) -> String {
+  let dir = src + "/solution"
+  let out = StringBuilder()
+  out.write_string(
+    "# Terminal-Bench oracle: upstream solution/ at /solution, then solve.sh.\n",
+  )
+  out.write_string("mkdir -p /solution\n")
+  for name in @fs.readdir(dir, sort=true) {
+    guard plain(name) && @fs.kind(dir + "/" + name, follow_symlink=false) is Regular else {
+      fail(dir + "/" + name + ": only plain files are supported")
+    }
+    let text = @fs.read_text(dir + "/" + name)
+    guard !text.split("\n").any(l => l == delimiter) else {
+      fail(dir + "/" + name + ": contains the heredoc delimiter")
+    }
+    let text = if text.has_suffix("\n") { text } else { text + "\n" }
+    out.write_string("cat > /solution/\{name} <<'\{delimiter}'\n\{text}\{delimiter}\n")
+  }
+  out.write_string("chmod +x /solution/*\nbash /solution/solve.sh\n")
+  out.to_string()
+}
+
+///|
+fn note(workdir : String) -> String {
+  (
+    $|
+    $|
+    $|## MoonHarbor execution
+    $|You work in your own agent container. The environment this task is about
+    $|(its files, installed programs and services, including \{workdir}) is a
+    $|separate container, reachable only through `/moonharbor/tools/task-exec`:
+    $|
+    $|    /moonharbor/tools/task-exec 'COMMAND'
+    $|
+    $|runs COMMAND with bash as the task's user in \{workdir} and returns its
+    $|output and exit status. Each call is a new shell: `cd` and variables do not
+    $|carry over, so chain steps with `&&`. Processes you start in the background
+    $|there keep running. A call stops after 600 seconds; `-t SECONDS` changes
+    $|that. `-i` forwards your stdin, for example
+    $|`/moonharbor/tools/task-exec -i 'cat > /app/x.py' < x.py`.
+    $|Files in your own container (such as /work) are not visible to the task
+    $|or its tests. When you exit, the hidden tests run once in the task container.
+  )
+}
+
+///|
+async fn copy_tree(src : String, dest : String) -> Unit {
+  guard @process.run("cp", ["-R", src + "/.", dest]).exit_code == 0 else {
+    fail("copy failed: " + src)
+  }
+}
+
+///|
+async fn convert(src : String, dest : String, launcher : String) -> Unit {
+  let toml = @fs.read_text(src + "/task.toml")
+  guard toml_string(toml, "docker_image") is Some(image) && valid_image(image) else {
+    fail(src + ": task.toml has no valid docker_image")
+  }
+  let internet = toml_raw(toml, "allow_internet") == Some("true")
+  let memory_mb = toml_int(toml, "memory_mb", 2048)
+  let cpus = toml_int(toml, "cpus", 1)
+  let workdir = workdir_of(@fs.read_text(src + "/environment/Dockerfile"))
+  @fs.mkdir(dest)
+  @fs.write_text(
+    dest + "/task.toml",
+    (
+      $|version = 1
+      $|image = "\{image}"
+      $|# Upstream images are amd64 only; other hosts emulate them.
+      $|platform = "linux/amd64"
+      $|# Terminal-Bench tasks run as the image's user (root), as upstream.
+      $|user = "image"
+      $|network = "\{if internet { "internet" } else { "none" }}"
+      $|# Docker agents reach the task container through task-exec.
+      $|exec = true
+      $|memory_mb = \{memory_mb}
+      $|cpus = \{cpus}
+      $|pids = 4096
+      $|
+    ),
+  )
+  @fs.write_text(
+    dest + "/instruction.md",
+    @fs.read_text(src + "/instruction.md").trim_end(chars=" \n\t\r").to_owned() +
+    note(workdir) +
+    "\n",
+  )
+  @fs.write_text(dest + "/solution.sh", solution(src))
+  @fs.write_text(dest + "/verify.sh", launcher)
+  @fs.mkdir(dest + "/verifier")
+  @fs.mkdir(dest + "/verifier/tests")
+  copy_tree(src + "/tests", dest + "/verifier/tests")
+}
+
+///|
+fn usage() -> String {
+  "moon run datasets/terminal_bench/import.mbtx -- TERMINAL_BENCH_2 [TASK ...] [--limit N] [--out DIR]"
+}
+
+///|
+async fn main {
+  let args = @env.args()
+  let ids : Array[String] = []
+  let mut source = ""
+  let mut out = ".moonharbor/terminal-bench"
+  let mut limit = -1
+  let mut i = 1
+  while i < args.length() {
+    let arg = args[i]
+    i += 1
+    match arg {
+      "--out" | "--limit" => {
+        guard i < args.length() else { fail("missing value for " + arg) }
+        let value = args[i]
+        i += 1
+        if arg == "--out" {
+          out = value
+        } else {
+          limit = @string.parse_int(value) catch {
+            _ => fail("--limit expects a number")
+          }
+        }
+      }
+      "--help" | "-h" => {
+        println(usage())
+        return
+      }
+      _ if arg.has_prefix("-") => fail("unknown option " + arg)
+      _ if source == "" => source = arg
+      _ => ids.push(arg)
+    }
+  }
+  guard source != "" else { fail(usage()) }
+  let root = @fs.realpath(source)
+  let available = []
+  for name in @fs.readdir(root, sort=true) {
+    if plain(name) &&
+      @fs.kind(root + "/" + name) is Directory &&
+      @fs.exists(root + "/" + name + "/task.toml") &&
+      @fs.exists(root + "/" + name + "/tests/test.sh") {
+      available.push(name)
+    }
+  }
+  guard !available.is_empty() else {
+    fail(root + ": expected a terminal-bench-2 checkout")
+  }
+  for id in ids {
+    guard available.contains(id) else { fail("unknown task " + id) }
+  }
+  let selected = available.filter(id => ids.is_empty() || ids.contains(id))
+  let selected = if limit >= 0 && limit < selected.length() {
+    selected[:limit].to_owned()
+  } else {
+    selected
+  }
+  guard !selected.is_empty() else { fail("no tasks match") }
+  let parent = @path.Path(out).dirname().to_string()
+  @fs.mkdir(parent, recursive=true, allow_existing=true)
+  let base = @fs.realpath(parent)
+  guard !@fs.exists(out) && base != root && !base.has_prefix(root + "/") else {
+    fail("choose a new output directory outside the source tree")
+  }
+  let launcher = @fs.read_text("datasets/terminal_bench/verify.sh")
+  let tmp = @process.run(
+      "mktemp",
+      ["-d", base + "/.import.XXXXXXXX"],
+      stdout=Collect,
+    )
+    .stdout_text()
+    .trim()
+    .to_owned()
+  errdefer @fs.remove(tmp, recursive=true)
+  for id in selected {
+    convert(root + "/" + id, tmp + "/" + id, launcher)
+  }
+  @fs.rename(tmp, out, replace=false)
+  println("Imported \{selected.length()} tasks")
+  println("Dataset: " + out)
+}

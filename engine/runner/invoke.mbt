@@ -8,6 +8,7 @@ async fn invoke(
   dir : String,
   services : String?,
   volume? : (String, String),
+  exec? : String,
 ) -> Int32 {
   let work = dir + "/workspace"
   let instruction = dir + "/instruction.md"
@@ -51,6 +52,9 @@ async fn invoke(
         }
         let args = @resource.limits(name, work, networks~, volume?)
         args.append(tools_mount(task))
+        if exec is Some(v) {
+          args.append(@docker.exec_agent_mounts(v, dir))
+        }
         args.append([
           "--mount",
           "type=bind,source=" + instruction + ",target=/instruction.md,readonly",

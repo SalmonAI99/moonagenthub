@@ -13,6 +13,7 @@ A **job** combines tasks, agents and samples. A **trial** runs one agent on one 
       engine/runner/trial.mbt   Prepare workspace, timeout, task services and task container
         environment/docker/compose.mbt  Optional task services: one Compose project per trial
         environment/docker/workdir.mbt  Optional workdir: a per-trial volume filled from the task image
+        environment/docker/exec.mbt     Optional exec channel: task-exec client, shared volume, dispatcher in the task container
         engine/runner/invoke.mbt    Launch the agent once
         engine/submission/          Stage verifier/, run verify.sh, collect $MOONHARBOR_REPORT
         engine/runner/logs.mbt      Import completed stdout and stderr
@@ -38,6 +39,7 @@ A **job** combines tasks, agents and samples. A **trial** runs one agent on one 
 | `environment/docker/` | Docker execution, builds, cleanup, task services (Compose) and the optional inference-only relay |
 | `environment/local/` | Trusted host process execution |
 | `datasets/generic/` | Dataset discovery and v1 manifest validation |
+| `datasets/terminal_bench/` | Standalone Terminal-Bench 2.0 importer and verifier launcher |
 | `datasets/swe_agi/` | Standalone MoonBit importer, verifier and evaluation server for SWE-AGI |
 | `exporters/jsonl/` | One result and its events per rollout line |
 | `exporters/atif/` | ATIF `trajectory.json` from an agent's reported events |

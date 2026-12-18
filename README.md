@@ -250,6 +250,28 @@ Leaderboards, test lists and trajectories for these results are served by the [M
 
 Jobs include `job.json`, `summary.json`, and a static report. Each trial has `workspace/`, `instruction.md`, `agent.stdout`, `agent.stderr`, `trajectory.jsonl`, `trajectory.json`, `result.json` and, when the verifier reports tests, `tests.json`. `trajectory.json` is the run in [ATIF](https://github.com/laude-institute/harbor/blob/main/rfcs/0001-trajectory-format.md), Harbor's Agent Trajectory Interchange Format (`ATIF-v1.7`). The instruction is the first user step. Each `step` event becomes an agent step with its reasoning and token metrics. Each `tool` or `shell` event becomes one of that step's tool calls, with its output as the observation. Plain-text output becomes one agent message. Totals go in `final_metrics`. `moonharbor atif [job]` writes it for trials recorded before this existed. Follow raw logs with `tail -f` during execution. After exit, the log adapter preserves plain text and JSON lines under `agent` events. Mini-SWE reports `event.type=step` for each model reply. Zero recorded steps can mean the program did not report any. Logs are not authoritative scores. Rollout export includes one record per trial, including errors; it cannot reconstruct decisions an agent did not log. Review logs and workspaces for sensitive data before sharing.
 
+### Shell environments (`user`, `network`, `exec`)
+
+Some benchmarks (Terminal-Bench) are about the task container itself: its installed programs, `/etc`, running services. Three optional `task.toml` keys support them:
+
+```toml
+user = "image"        # run as the image's user (usually root) with Docker's default capabilities and the image's WORKDIR
+network = "internet"  # the task container gets Docker's bridge network; agent containers keep --agent-network
+exec = true           # Docker agents get /moonharbor/tools/task-exec
+```
+
+`task-exec [-i] [-t SECONDS] 'COMMAND'` runs COMMAND with bash (else sh) as the task's user in its working directory and returns stdout, stderr and the exit status. Each call is a new shell; `-i` forwards stdin; the default limit is 600 s. A per-trial Docker volume at `/moonharbor/exec` is shared by the agent and task containers: the client writes a request there and a dispatcher started inside the task container runs it. The agent never gets Docker access, and the host never reads the volume. The agent has full control of the task container (as upstream Terminal-Bench does), so `verify.sh` must not trust state the agent could prepare. `exec` cannot be combined with `compose`, `workdir` or a task `tools/` folder. Host (`local:`) agents such as Mini-SWE already run commands in the task container and ignore it. OpenSeek picks the client up like any task-provided program (escalated `mbtx` snippet).
+
+### Terminal-Bench 2.0
+
+```sh
+git clone --depth 1 https://github.com/laude-institute/terminal-bench-2.git ../benchmarks/terminal-bench-2
+moon run datasets/terminal_bench/import.mbtx -- ../benchmarks/terminal-bench-2 [TASK ...] [--limit N] [--out DIR]
+./moonharbor run -a oracle -d .moonharbor/terminal-bench/fix-git --timeout 1200
+```
+
+Each task uses upstream's prebuilt `docker_image` (amd64, emulated on Apple Silicon) with `user = "image"`, `exec = true`, upstream's `memory_mb` and `cpus`, and `network = "internet"` when upstream allows it (all 89 tasks do; upstream's `test.sh` also downloads uv and pytest while grading). The instruction gets a note on `task-exec`. `verify.sh` removes `/tests` and `/logs/verifier`, copies upstream's `tests/` to `/tests`, runs `test.sh` unchanged and maps `reward.txt` (1 pass, 0 fail, missing = error). The oracle recreates upstream's `solution/` at `/solution` and runs `solve.sh`.
+
 ## Results hub: view and upload
 
 The [MoonHarbor Hub](../moonbitlangBench) is a MoonBit web server. It shows

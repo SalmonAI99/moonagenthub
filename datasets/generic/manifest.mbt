@@ -27,6 +27,32 @@ pub async fn optional(path : String, key : String) -> String? {
 }
 
 ///|
+/// An optional array of strings, empty when missing.
+pub async fn strings(path : String, key : String) -> Array[String] {
+  match table(path).get(key) {
+    None => []
+    Some(TomlArray(items)) =>
+      items.map(item => {
+        guard item is TomlString(s) else {
+          fail("\{path}: \{key} must be an array of strings")
+        }
+        s
+      })
+    Some(_) => fail("\{path}: \{key} must be an array of strings")
+  }
+}
+
+///|
+/// An optional boolean key, false when missing.
+pub async fn flag(path : String, key : String) -> Bool {
+  match table(path).get(key) {
+    None => false
+    Some(TomlBoolean(b)) => b
+    Some(_) => fail("\{path}: \{key} must be true or false")
+  }
+}
+
+///|
 /// Optional task container limits. Missing keys keep the defaults; values of
 /// the wrong type or out of range are errors, never silently clamped.
 pub async fn resources(path : String) -> @task.Resources {
@@ -159,4 +185,22 @@ test "compose_path stays inside the task directory" {
   assert_false(compose_path("../compose.yaml"))
   assert_false(compose_path("env//compose.yaml"))
   assert_false(compose_path("-f"))
+}
+
+///|
+/// An artifact is an absolute, normalized path other than `/`.
+pub fn artifact_path(value : String) -> Bool {
+  guard value.strip_prefix("/") is Some(rest) && rest != "" else {
+    return false
+  }
+  rest.split("/").all(part => part != "" && part != "." && part != "..")
+}
+
+///|
+test "artifact_path" {
+  assert_true(artifact_path("/app/out.json"))
+  assert_true(artifact_path("/tmp/agent.patch"))
+  assert_false(artifact_path("/"))
+  assert_false(artifact_path("app/x"))
+  assert_false(artifact_path("/app/../etc"))
 }
