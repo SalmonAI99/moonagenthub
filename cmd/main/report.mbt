@@ -68,7 +68,7 @@ async fn stage_view(
   jobs : Array[String],
   dir : String,
   hub_src : String,
-) -> Int {
+) -> Int32 {
   // Only `<dir>/stage` is emptied; `<dir>/site` is owned by the builder.
   let stage = dir + "/stage"
   if @fs.exists(stage) {
@@ -109,8 +109,16 @@ fn hub_exe(src : String) -> String {
 ///|
 async fn build_hub(src : String, dir : String) -> Unit {
   let code = @process.run(hub_exe(src), [
-    "build", "--data", dir + "/stage/data", "--out", dir + "/site", "--blog",
-    src + "/blog", "--static", src + "/static", "--trajectories",
+    "build",
+    "--data",
+    dir + "/stage/data",
+    "--out",
+    dir + "/site",
+    "--blog",
+    src + "/blog",
+    "--static",
+    src + "/static",
+    "--trajectories",
     dir + "/stage/trajectories",
   ])
   guard code == 0 else { fail("hub build exited with status \{code}") }
@@ -131,9 +139,7 @@ async fn list_jobs(root : String) -> Array[String] {
 /// serve it, rebuilding when jobs change. MOONHARBOR_HUB_SRC points at its
 /// checkout; the default is a sibling folder.
 async fn serve_hub(job : String?, port : Int32) -> Unit {
-  let src = @env.get_env_var("MOONHARBOR_HUB_SRC").unwrap_or(
-    "../moonharborhub",
-  )
+  let src = @env.get_env_var("MOONHARBOR_HUB_SRC").unwrap_or("../moonharborhub")
   guard @fs.can_read(src + "/src/cmd/moonharborhub/main.mbt") else {
     fail(
       "MoonHarbor Hub not found at \{src}. Clone it there or set MOONHARBOR_HUB_SRC. For a single-file report, use `moonharbor view --static`.",
@@ -168,7 +174,11 @@ async fn serve_hub(job : String?, port : Int32) -> Unit {
   @async.with_task_group(fn(g) {
     g.spawn_bg(async fn() {
       let code = @process.run(hub_exe(src), [
-        "serve", "--dir", dir + "/site", "--port", port.to_string(),
+        "serve",
+        "--dir",
+        dir + "/site",
+        "--port",
+        port.to_string(),
       ])
       guard code == 0 else { fail("hub server exited with status \{code}") }
     })

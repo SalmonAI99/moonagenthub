@@ -27,7 +27,9 @@ async test "stage_view" {
   assert_true(
     @fs.exists(dir + "/stage/data/runs/1797000000000-abc-openseek/run.json"),
   )
-  assert_true(@fs.exists(dir + "/stage/data/benchmarks/swe-agi-v4/benchmark.toml"))
+  assert_true(
+    @fs.exists(dir + "/stage/data/benchmarks/swe-agi-v4/benchmark.toml"),
+  )
   let meta = @json.parse(
     read(dir + "/stage/data/runs/1797000000000-abc-openseek/run.json"),
   )

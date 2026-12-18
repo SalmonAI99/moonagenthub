@@ -151,17 +151,20 @@ async fn start(
   }
   // The project as the agent finds it, if it is a git repository, for model.patch.
   let base = if volume is Some(_) { snapshot(id) } else { "" }
-  run_trial(() => invoke(cfg, task, agent, id, root, services, volume?, exec?), () => {
-    // Before grading: verifiers may change the tree (reset tests, apply patches).
-    if base != "" {
-      save_patch(id, base, root)
-    }
-    if task.verifier_image != "" {
-      separate_verify(task, id, root)
-    } else {
-      @submission.verify(id, task.path, root)
-    }
-  })
+  run_trial(
+    () => invoke(cfg, task, agent, id, root, services, volume?, exec?),
+    () => {
+      // Before grading: verifiers may change the tree (reset tests, apply patches).
+      if base != "" {
+        save_patch(id, base, root)
+      }
+      if task.verifier_image != "" {
+        separate_verify(task, id, root)
+      } else {
+        @submission.verify(id, task.path, root)
+      }
+    },
+  )
 }
 
 ///|

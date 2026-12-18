@@ -15,8 +15,17 @@ async fn separate_verify(
     // Like Harbor, a failed collect is not fatal: the tests see what exists.
     // Root's git refuses a workdir volume owned by the workspace owner.
     let (code, _, err) = @docker.docker([
-      "exec", "-e", "GIT_CONFIG_COUNT=1", "-e", "GIT_CONFIG_KEY_0=safe.directory",
-      "-e", "GIT_CONFIG_VALUE_0=*", id, "/bin/sh", "-c", task.collect,
+      "exec",
+      "-e",
+      "GIT_CONFIG_COUNT=1",
+      "-e",
+      "GIT_CONFIG_KEY_0=safe.directory",
+      "-e",
+      "GIT_CONFIG_VALUE_0=*",
+      id,
+      "/bin/sh",
+      "-c",
+      task.collect,
     ])
     if code != 0 {
       println("note: \{id}: collect exited \{code}: \{err.trim()}")
@@ -28,7 +37,9 @@ async fn separate_verify(
     let paths = task.artifacts.map(a => a.strip_prefix("/").unwrap().to_owned())
     @process.run(
       "docker",
-      ["exec", id, "tar", "-C", "/", "--ignore-failed-read", "-cf", "-", ..paths],
+      [
+        "exec", id, "tar", "-C", "/", "--ignore-failed-read", "-cf", "-", ..paths,
+      ],
       stdin=@process.redirect_from_file("/dev/null"),
       stdout=@process.redirect_to_file(archive),
       stderr=@process.redirect_to_file(root + "/artifacts.log"),
@@ -52,7 +63,12 @@ async fn separate_verify(
     args.append(["--platform", task.platform])
   }
   args.append([
-    "-d", "--entrypoint", "/bin/sh", task.verifier_image, "-c", "exec sleep infinity",
+    "-d",
+    "--entrypoint",
+    "/bin/sh",
+    task.verifier_image,
+    "-c",
+    "exec sleep infinity",
   ])
   defer @docker.cleanup(name)
   @docker.checked(args) |> ignore
