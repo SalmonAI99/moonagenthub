@@ -18,13 +18,16 @@ async test "stage_view" {
     "name = \"x\"\n",
   )
   let dir = root + "/view"
-  @fs.mkdir(dir + "/stale", recursive=true)
+  @fs.mkdir(dir + "/stage/stale", recursive=true)
+  @fs.mkdir(dir + "/site", recursive=true)
+  @fs.write_file(dir + "/site/index.html", "live")
   assert_eq(stage_view([a, b], dir, hub), 1)
-  assert_false(@fs.exists(dir + "/stale"))
+  assert_false(@fs.exists(dir + "/stage/stale"))
+  assert_true(@fs.exists(dir + "/site/index.html"))
   assert_true(
-    @fs.exists(dir + "/data/runs/1797000000000-abc-openseek/run.json"),
+    @fs.exists(dir + "/stage/data/runs/1797000000000-abc-openseek/run.json"),
   )
-  assert_true(@fs.exists(dir + "/data/benchmarks/swe-agi-v4/benchmark.toml"))
+  assert_true(@fs.exists(dir + "/stage/data/benchmarks/swe-agi-v4/benchmark.toml"))
 }
 
 ///|

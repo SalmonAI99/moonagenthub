@@ -69,19 +69,23 @@ async fn stage_view(
   dir : String,
   hub_src : String,
 ) -> Int {
-  @fs.rmdir(dir, recursive=true, allow_missing=true)
-  @fs.mkdir(dir + "/data", recursive=true)
+  // Only `<dir>/stage` is emptied; `<dir>/site` is owned by the builder.
+  let stage = dir + "/stage"
+  if @fs.exists(stage) {
+    @fs.rmdir(stage, recursive=true)
+  }
+  @fs.mkdir(stage + "/data", recursive=true)
   for sub in ["benchmarks", "agents"] {
     let from = hub_src + "/submissions-template/" + sub
     if @fs.exists(from) {
-      guard @process.run("cp", ["-R", from, dir + "/data/"]) == 0 else {
+      guard @process.run("cp", ["-R", from, stage + "/data/"]) == 0 else {
         fail("copy of \{from} failed")
       }
     }
   }
   let mut n = 0
   for job in jobs {
-    let runs = package_job(job, dir) catch {
+    let runs = package_job(job, stage) catch {
       e => {
         println("skip \{job}: \{e}")
         []
@@ -93,11 +97,16 @@ async fn stage_view(
 }
 
 ///|
+fn hub_exe(src : String) -> String {
+  src + "/_build/native/release/build/cmd/moonharborhub/moonharborhub.exe"
+}
+
+///|
 async fn build_hub(src : String, dir : String) -> Unit {
-  let code = @process.run("moon", [
-    "-C", src, "run", "--release", "src/cmd/moonharborhub", "--", "build",
-    "--data", dir + "/data", "--out", dir + "/site", "--blog", src + "/blog",
-    "--static", src + "/static", "--trajectories", dir + "/trajectories",
+  let code = @process.run(hub_exe(src), [
+    "build", "--data", dir + "/stage/data", "--out", dir + "/site", "--blog",
+    src + "/blog", "--static", src + "/static", "--trajectories",
+    dir + "/stage/trajectories",
   ])
   guard code == 0 else { fail("hub build exited with status \{code}") }
 }
@@ -136,17 +145,25 @@ async fn serve_hub(job : String?, port : Int32) -> Unit {
       None => list_jobs(@fs.realpath(root))
     }
   }
-  @fs.mkdir(".moonharbor/view", recursive=true)
+  @fs.mkdir(".moonharbor/view", recursive=true) catch {
+    _ => ()
+  }
   let dir = @fs.realpath(".moonharbor") + "/view"
+  // Build the hub once; run the binary directly (server is a direct child).
+  guard @process.run("moon", [
+      "-C", src, "build", "--release", "src/cmd/moonharborhub",
+    ]) ==
+    0 else {
+    fail("building the hub failed")
+  }
   let mut jobs = jobs_now()
   let n = stage_view(jobs, dir, src)
   println("staged \{n} run(s)")
   build_hub(src, dir)
   @async.with_task_group(fn(g) {
     g.spawn_bg(async fn() {
-      let code = @process.run("moon", [
-        "-C", src, "run", "--release", "src/cmd/moonharborhub", "--", "serve",
-        "--dir", dir + "/site", "--port", port.to_string(),
+      let code = @process.run(hub_exe(src), [
+        "serve", "--dir", dir + "/site", "--port", port.to_string(),
       ])
       guard code == 0 else { fail("hub server exited with status \{code}") }
     })
@@ -157,11 +174,13 @@ async fn serve_hub(job : String?, port : Int32) -> Unit {
         jobs = jobs_now() catch { _ => jobs }
         let now = jobs_signature(jobs)
         if now != sig {
-          sig = now
           println("jobs changed; rebuilding")
-          stage_view(jobs, dir, src) |> ignore
-          build_hub(src, dir) catch {
-            e => println("rebuild failed: \{e}")
+          try {
+            stage_view(jobs, dir, src) |> ignore
+            build_hub(src, dir)
+            sig = now
+          } catch {
+            e => println("rebuild failed (will retry): \{e}")
           }
         }
       }
