@@ -87,7 +87,9 @@ async fn push_trajectories(
 ) -> TrajectoryRefOut {
   match store {
     Dir(path) => {
-      @fs.mkdir(path, recursive=true)
+      guard @process.run("mkdir", ["-p", path]) == 0 else {
+        fail("create \{path} failed")
+      }
       guard @process.run("cp", ["-R", dir + "/.", path + "/"]) == 0 else {
         fail("copy trajectories to \{path} failed")
       }

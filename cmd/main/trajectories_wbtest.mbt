@@ -62,3 +62,18 @@ async test "hf token resolution" {
   assert_eq(hf_token(None, None, None, Some(root + "/nowhere")), None)
   assert_eq(hf_token(None, None, None, None), None)
 }
+
+///|
+async test "dir store accepts a second push" {
+  let root = @fs.tmpdir(prefix="mh-traj-")
+  defer @fs.rmdir(root, recursive=true)
+  @fs.mkdir(root + "/a/runs/r1/trials/t1", recursive=true)
+  @fs.write_file(root + "/a/runs/r1/trials/t1/trajectory.json", "{}")
+  @fs.mkdir(root + "/b/runs/r2/trials/t2", recursive=true)
+  @fs.write_file(root + "/b/runs/r2/trials/t2/trajectory.json", "{}")
+  let store = Dir(root + "/store")
+  ignore(push_trajectories(store, root + "/a", "m"))
+  ignore(push_trajectories(store, root + "/b", "m"))
+  assert_true(@fs.exists(root + "/store/runs/r1/trials/t1/trajectory.json"))
+  assert_true(@fs.exists(root + "/store/runs/r2/trials/t2/trajectory.json"))
+}
