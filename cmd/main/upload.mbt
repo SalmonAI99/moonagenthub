@@ -1,6 +1,6 @@
 ///|
 /// Default results registry; `--registry` or MOONHARBOR_REGISTRY overrides it.
-let default_registry = "https://github.com/SalmonAI99/moonBench-submissions.git"
+let default_registry = "git@github.com:SalmonAI99/moonharborhub-submissions.git"
 
 ///|
 /// Registry checks reject larger files (see the hub's `check`).
@@ -206,6 +206,12 @@ async fn package_job(
     Some(h) if h.length() > 1 => Some(h)
     _ => None
   }
+  let scrub_home = (s : String) => {
+    match home {
+      Some(h) => s.replace_all(old=h, new="~")
+      None => s
+    }
+  }
   // Pass 1: finished trials, grouped by agent.
   let trials : Array[(String, @trial.Trial)] = []
   let agents : Array[String] = []
@@ -250,6 +256,11 @@ async fn package_job(
     } else {
       slugify(job_name + "-" + f)
     }
+    for other, p in packaged {
+      guard p.run_id != run_id else {
+        fail("agents \{other} and \{a} would get the same run id \{run_id}")
+      }
+    }
     packaged[a] = {
       benchmark: bench,
       run_id,
@@ -274,11 +285,7 @@ async fn package_job(
     }
     // Task paths and the home folder are local details; the registry is public.
     let scrub = (s : String) => {
-      let s = s.replace_all(old=trial.task, new=task)
-      match home {
-        Some(h) => s.replace_all(old=h, new="~")
-        None => s
-      }
+      scrub_home(s.replace_all(old=trial.task, new=task))
     }
     @fs.write_file(
       dst + "/result.json",
@@ -333,7 +340,7 @@ async fn package_job(
     }
     @fs.write_file(
       "\{staging}/data/runs/\{run.run_id}/run.json",
-      doc.stringify(indent=2) + "\n",
+      scrub_home(doc.stringify(indent=2) + "\n"),
     )
     out.push(run)
   }
@@ -341,12 +348,20 @@ async fn package_job(
 }
 
 ///|
-/// Package a job and open a pull request against the results registry.
+fn agent_stub(family : String) -> String {
+  "---\nname: \{family}\nhomepage:\nrepo:\n---\nTODO: describe this agent's design choices.\n"
+}
+
+///|
+/// Package a job, store its trajectories, and open a pull request against the
+/// results registry.
 async fn upload(
   job : String,
   benchmark? : String,
   agent? : String,
   registry? : String,
+  registry_dir? : String,
+  trajectories? : String,
   dry_run~ : Bool = false,
 ) -> Unit {
   let job = @fs.realpath(job)
@@ -356,7 +371,7 @@ async fn upload(
   }
   let runs = package_job(job, staging, benchmark?, only_agent?=agent)
   for r in runs {
-    println("Packaged \{r.agent_name} → runs/\{r.run_id}")
+    println("Packaged \{r.agent_name} → runs/\{r.run_id} (\{r.benchmark})")
   }
   if dry_run {
     println("Dry run: review \{staging}, then rerun without --dry-run.")
@@ -366,9 +381,13 @@ async fn upload(
     Some(u) => u
     None => @env.get_env_var("MOONHARBOR_REGISTRY").unwrap_or(default_registry)
   }
-  let checkout = @env.get_env_var("MOONHARBOR_REGISTRY_DIR").unwrap_or(
-    ".moonharbor/registry",
-  )
+  let checkout = match registry_dir {
+    Some(d) => d
+    None =>
+      @env.get_env_var("MOONHARBOR_REGISTRY_DIR").unwrap_or(
+        ".moonharbor/registry",
+      )
+  }
   if !@fs.exists(checkout + "/.git") {
     let code = @process.run("git", ["clone", "--quiet", url, checkout])
     guard code == 0 else { fail("git clone \{url} failed") }
@@ -395,22 +414,65 @@ async fn upload(
   }
   git_ok(checkout, ["checkout", "--quiet", "-B", branch, "origin/" + base])
   |> ignore
+  // Refuse before anything is pushed anywhere.
   for r in runs {
-    let target = "\{checkout}/runs/\{r.run_id}"
-    guard !@fs.exists(target) else {
+    guard @fs.exists("\{checkout}/benchmarks/\{r.benchmark}/benchmark.toml") else {
+      fail("benchmark \{r.benchmark} is not in the registry")
+    }
+    guard !@fs.exists("\{checkout}/runs/\{r.run_id}") else {
       fail("runs/\{r.run_id} is already in the registry")
     }
   }
-  if !@fs.exists(checkout + "/runs") {
-    @fs.mkdir(checkout + "/runs")
+  let store = trajectory_store(
+    match trajectories {
+      Some(t) => Some(t)
+      None => @env.get_env_var("MOONHARBOR_TRAJECTORIES")
+    },
+  )
+  let run_list = runs.map(r => "runs/\{r.run_id}").join(", ")
+  let tref = if runs.any(r => !r.trajectory_trials.is_empty()) {
+    let r = push_trajectories(
+      store,
+      staging + "/trajectories",
+      "Add trajectories for \{run_list}",
+    )
+    println("Trajectories: \{r.dataset} @ \{r.revision}")
+    r
+  } else {
+    let dataset = match store {
+      HuggingFace(id) => id
+      Dir(_) => "local"
+    }
+    { dataset, revision: "", }
+  }
+  stamp_trajectories(staging + "/data", runs, tref)
+  // Stub agent pages for new families.
+  for r in runs {
+    let readme = "\{staging}/data/agents/\{r.agent}/README.md"
+    if !@fs.exists("\{checkout}/agents/\{r.agent}/README.md") &&
+      !@fs.exists(readme) {
+      @fs.mkdir("\{staging}/data/agents/\{r.agent}", recursive=true)
+      @fs.write_file(readme, agent_stub(r.agent))
+    }
   }
   guard @process.run("cp", ["-R", staging + "/data/.", checkout + "/"]) == 0 else {
     fail("copy into registry checkout failed")
   }
-  git_ok(checkout, ["add", "runs"]) |> ignore
-  let names = runs.map(r => r.agent_name).join(", ")
-  let title = "Add \{first.benchmark} results: \{names}"
-  git_ok(checkout, ["commit", "--quiet", "-m", title]) |> ignore
+  git_ok(checkout, ["add", "runs", "agents"]) |> ignore
+  let families = []
+  for r in runs {
+    if !families.contains(r.agent) {
+      families.push(r.agent)
+    }
+  }
+  let title = "Add \{first.benchmark} results: \{families.join(", ")}"
+  // Commit even when no git identity is configured.
+  let identity = if git(checkout, ["config", "user.email"]).0 == 0 {
+    []
+  } else {
+    ["-c", "user.name=moonharbor", "-c", "user.email=moonharbor@localhost"]
+  }
+  git_ok(checkout, [..identity, "commit", "--quiet", "-m", title]) |> ignore
   // Maintainers push a branch; others push to a fork.
   let mut head = branch
   let pushed = git(checkout, [
@@ -436,12 +498,19 @@ async fn upload(
     None =>
       println("Pushed \{branch} to \{url}. Open a pull request into \{base}.")
     Some(r) => {
+      let revision = if tref.revision.is_empty() {
+        "none (no trajectories)"
+      } else {
+        tref.revision
+      }
       let body =
         $|Results uploaded with `moonharbor upload`.
         $|
-        $|Runs: \{runs.map(r => "runs/\{r.run_id}").join(", ")}
+        $|Runs: \{run_list}
         $|
-        $|Check locally with `hub check` before merging.
+        $|Trajectories: `\{tref.dataset}` at revision `\{revision}`
+        $|
+        $|`moonharborhub check` runs in CI.
       let (code, out, err) = @process.collect_output("gh", [
         "pr", "create", "--repo", r, "--base", base, "--head", head, "--title", title,
         "--body", body,

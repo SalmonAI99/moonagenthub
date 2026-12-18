@@ -49,6 +49,7 @@ async fn fixture(
   root : String,
   dataset : String,
   agents : Array[String],
+  model~ : String = "m1",
 ) -> String {
   let job = root + "/1797000000000-abc"
   let task = root + "/data/swe-agi-v4/toml"
@@ -58,7 +59,7 @@ async fn fixture(
     .join(",")
   @fs.write_file(
     job + "/job.json",
-    "{\"version\":1,\"config\":{\"dataset\":\"\{dataset}\",\"model\":\"m1\",\"samples\":1,\"steps\":20,\"timeout\":60,\"network\":false,\"inference_only\":true,\"forward\":[\"OPENAI_API_KEY\"]},\"agents\":[\{list}]}",
+    "{\"version\":1,\"config\":{\"dataset\":\"\{dataset}\",\"model\":\"\{model}\",\"samples\":1,\"steps\":20,\"timeout\":60,\"network\":false,\"inference_only\":true,\"forward\":[\"OPENAI_API_KEY\"]},\"agents\":[\{list}]}",
   )
   for i, a in agents {
     let t = job + "/trials/t\{i + 1}"
@@ -173,4 +174,183 @@ async test "baselines only refused" {
     e => Err(e.to_string())
   }
   assert_true(r is Err(e) && e.contains("only baseline agents"))
+}
+
+///|
+async test "home is scrubbed everywhere" {
+  guard @env.get_env_var("HOME") is Some(home) && home.length() > 1 else {
+    return
+  }
+  let root = @fs.tmpdir(prefix="mh-upload-")
+  defer @fs.rmdir(root, recursive=true)
+  let job = fixture(
+    root,
+    "x/swe-agi-v4",
+    ["moonharbor-openseek:0.9.2"],
+    model=home + "/models/m",
+  )
+  @fs.write_file(job + "/trials/t1/trajectory.json", "{\"p\":\"\{home}/x\"}")
+  let runs = package_job(job, root + "/staging")
+  let id = runs[0].run_id
+  let meta = read("\{root}/staging/data/runs/\{id}/run.json")
+  assert_false(meta.contains(home))
+  assert_true(meta.contains("~/models/m"))
+  let traj = read(
+    "\{root}/staging/trajectories/runs/\{id}/trials/t1/trajectory.json",
+  )
+  assert_false(traj.contains(home))
+  assert_true(traj.contains("~/x"))
+}
+
+///|
+async test "colliding run ids refused" {
+  let root = @fs.tmpdir(prefix="mh-upload-")
+  defer @fs.rmdir(root, recursive=true)
+  let job = fixture(root, "x/swe-agi-v4", ["claude", "moonharbor-claude-code"])
+  let r = Ok(package_job(job, root + "/staging")) catch {
+    e => Err(e.to_string())
+  }
+  assert_true(r is Err(e) && e.contains("same run id"))
+}
+
+///|
+async fn sh(dir : String, args : Array[String]) -> String {
+  let (code, out, err) = @process.collect_output(
+    "git",
+    ["-C", dir, "-c", "user.name=t", "-c", "user.email=t@t", ..args],
+  )
+  guard code == 0 else { fail("git failed: \{err.text()}") }
+  out.text()
+}
+
+///|
+async fn seed_registry(root : String, with_benchmark : Bool) -> String {
+  let bare = root + "/registry.git"
+  let seed = root + "/seed"
+  guard @process.run("git", ["init", "--quiet", "-b", "main", seed]) == 0 else {
+    fail("git init failed")
+  }
+  if with_benchmark {
+    @fs.mkdir(seed + "/benchmarks/swe-agi-v4", recursive=true)
+    @fs.write_file(
+      seed + "/benchmarks/swe-agi-v4/benchmark.toml",
+      "name = \"SWE-AGI v4\"\n",
+    )
+  } else {
+    @fs.write_file(seed + "/README.md", "x")
+  }
+  sh(seed, ["add", "."]) |> ignore
+  sh(seed, ["commit", "--quiet", "-m", "seed"]) |> ignore
+  guard @process.run("git", ["clone", "--quiet", "--bare", seed, bare]) == 0 else {
+    fail("bare clone failed")
+  }
+  bare
+}
+
+///|
+fn[T] err_text(r : Result[T, String]) -> String {
+  match r {
+    Err(e) => e
+    Ok(_) => ""
+  }
+}
+
+///|
+async test "upload to local registry" {
+  let root = @fs.tmpdir(prefix="mh-upload-")
+  defer @fs.rmdir(root, recursive=true)
+  let bare = seed_registry(root, true)
+  let job = fixture(root, "x/swe-agi-v4", ["moonharbor-openseek:0.9.2"])
+  let store = root + "/store"
+  let id = "1797000000000-abc-openseek"
+  upload(
+    job,
+    registry=bare,
+    registry_dir=root + "/checkout",
+    trajectories=store,
+  )
+  let shown = sh(bare, ["show", "upload/\{id}:runs/\{id}/run.json"])
+  assert_true(
+    @json.parse(shown)
+    is {
+      "trajectories": {
+        "dataset": "local",
+        "revision": "local",
+        "trials": ["t1"],
+        ..
+      },
+      ..
+    },
+  )
+  let readme = sh(bare, ["show", "upload/\{id}:agents/openseek/README.md"])
+  assert_true(readme.has_prefix("---\nname: openseek\n"))
+  assert_true(@fs.exists("\{store}/runs/\{id}/trials/t1/trajectory.json"))
+  // Second upload: merge the first branch, then it must be refused.
+  let scratch = root + "/scratch"
+  guard @process.run("git", ["clone", "--quiet", bare, scratch]) == 0 else {
+    fail("clone failed")
+  }
+  sh(scratch, ["merge", "--quiet", "origin/upload/\{id}"]) |> ignore
+  sh(scratch, ["push", "--quiet", "origin", "HEAD:main"]) |> ignore
+  @fs.rmdir(store, recursive=true)
+  let r = Ok(
+    upload(
+      job,
+      registry=bare,
+      registry_dir=root + "/checkout",
+      trajectories=store,
+    ),
+  ) catch {
+    e => Err(e.to_string())
+  }
+  assert_true(err_text(r).contains("already in the registry"))
+  assert_false(@fs.exists(store))
+}
+
+///|
+async test "oversize trajectory uploads without trials" {
+  let root = @fs.tmpdir(prefix="mh-upload-")
+  defer @fs.rmdir(root, recursive=true)
+  let bare = seed_registry(root, true)
+  let job = fixture(root, "x/swe-agi-v4", ["moonharbor-openseek:0.9.2"])
+  @fs.write_file(
+    job + "/trials/t1/trajectory.json",
+    String::make(8 * 1024 * 1024 + 1, 'a'),
+  )
+  let store = root + "/store"
+  upload(
+    job,
+    registry=bare,
+    registry_dir=root + "/checkout",
+    trajectories=store,
+  )
+  let id = "1797000000000-abc-openseek"
+  let shown = sh(bare, ["show", "upload/\{id}:runs/\{id}/run.json"])
+  assert_true(
+    @json.parse(shown) is { "trajectories": { "trials": [], .. }, .. },
+  )
+  assert_false(@fs.exists(store))
+}
+
+///|
+async test "benchmark missing from registry" {
+  let root = @fs.tmpdir(prefix="mh-upload-")
+  defer @fs.rmdir(root, recursive=true)
+  let bare = seed_registry(root, false)
+  let job = fixture(root, "x/swe-agi-v4", ["moonharbor-openseek:0.9.2"])
+  let store = root + "/store"
+  let r = Ok(
+    upload(
+      job,
+      registry=bare,
+      registry_dir=root + "/checkout",
+      trajectories=store,
+    ),
+  ) catch {
+    e => Err(e.to_string())
+  }
+  assert_true(
+    err_text(r).contains("benchmark swe-agi-v4 is not in the registry"),
+  )
+  assert_false(@fs.exists(store))
 }

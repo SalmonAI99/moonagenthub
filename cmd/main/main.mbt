@@ -42,6 +42,7 @@ async fn cli(args : ArrayView[String]) -> Unit {
         benchmark?=ctx.get_string("benchmark"),
         agent?=ctx.get_string("agent"),
         registry?=ctx.get_string("registry"),
+        trajectories?=ctx.get_string("trajectories"),
         dry_run=ctx.get_bool("dry-run"),
       )
     "run" | "compare" | "rollout" => {

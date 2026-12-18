@@ -155,7 +155,11 @@ let app : @admiral.CliApp = {
           @admiral.string("agent", description="Only this agent's trials"),
           @admiral.string(
             "registry",
-            description="Registry git URL (default: MOONHARBOR_REGISTRY or SalmonAI99/moonBench-submissions)",
+            description="Registry git URL (default: MOONHARBOR_REGISTRY or SalmonAI99/moonharborhub-submissions)",
+          ),
+          @admiral.string(
+            "trajectories",
+            description="Trajectory store: Hugging Face dataset or local folder (default: MOONHARBOR_TRAJECTORIES or SalmonAI99/moonharborhub-trajectories)",
           ),
           @admiral.bool(
             "dry-run",
