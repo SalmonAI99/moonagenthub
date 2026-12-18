@@ -38,37 +38,79 @@ fn base_name(path : String) -> String {
 }
 
 ///|
-/// Must match the hub's `benchmark_of_dataset`.
-fn benchmark_of(dataset : String) -> String {
-  let low = dataset.to_lower()
-  if low.contains("swe-agi") ||
-    low.contains("sweagi") ||
-    low.contains("swe_agi") {
-    "swe-agi"
-  } else if low.contains("programbench") {
-    "programbench"
-  } else if low.contains("moonbit-swe") {
-    "moonbit-swe"
-  } else {
-    slugify(base_name(dataset))
+/// The five MoonHarbor benchmarks the registry accepts.
+let benchmark_ids : Array[String] = [
+  "swe-agi-v4", "programbench", "swe-bench-pro", "terminal-bench", "swe-bench-mbt",
+]
+
+///|
+/// Benchmark id and the path component that named it.
+fn benchmark_match(dataset : String) -> (String, String)? {
+  for part in dataset.split("/") {
+    let low = part.to_lower()
+    if low == "swe-agi-v4" {
+      return Some(("swe-agi-v4", part.to_owned()))
+    }
+    if low.has_prefix("programbench") {
+      return Some(("programbench", part.to_owned()))
+    }
+    if low.has_prefix("swe-bench-pro") {
+      return Some(("swe-bench-pro", part.to_owned()))
+    }
+    if low.has_prefix("terminal-bench-4") {
+      return Some(("terminal-bench", part.to_owned()))
+    }
+    if low.has_prefix("moonbit-swe-test") {
+      return Some(("swe-bench-mbt", part.to_owned()))
+    }
   }
+  None
+}
+
+///|
+fn benchmark_id(dataset : String) -> String? {
+  benchmark_match(dataset).map(m => m.0)
 }
 
 ///|
 /// The dataset folder naming the benchmark variant, e.g. `swe-agi-v4` for
 /// `.moonharbor/swe-agi-v4/csv`. Only this name is uploaded, never the path.
 fn dataset_variant(dataset : String) -> String {
-  for part in dataset.split("/") {
-    let low = part.to_lower()
-    if low.contains("swe-agi") ||
-      low.contains("sweagi") ||
-      low.contains("swe_agi") ||
-      low.contains("programbench") ||
-      low.contains("moonbit-swe") {
-      return part.to_owned()
-    }
+  match benchmark_match(dataset) {
+    Some((_, part)) => part
+    None => base_name(dataset)
   }
-  base_name(dataset)
+}
+
+///|
+/// `moonharbor-openseek:0.9.2` -> `("openseek", "0.9.2")`.
+fn agent_family(name : String) -> (String, String) {
+  let rest = name.strip_prefix("moonharbor-").unwrap_or(name)
+  let (family, version) = match rest.find(":") {
+    Some(i) => (rest[:i].to_owned(), rest[i + 1:].to_owned())
+    None => (rest.to_owned(), "")
+  }
+  let family = match family {
+    "claude" => "claude-code"
+    "react" => "mini-swe"
+    f => f
+  }
+  (slugify(family), version)
+}
+
+///|
+fn is_baseline(name : String) -> Bool {
+  name == "oracle" || name == "nop"
+}
+
+///|
+#derive(Eq, Debug)
+struct PackagedRun {
+  benchmark : String
+  run_id : String
+  agent : String
+  agent_name : String
+  trajectory_trials : Array[String]
 }
 
 ///|
@@ -105,14 +147,15 @@ async fn git_ok(dir : String, args : Array[String]) -> String {
 }
 
 ///|
-/// Write `benchmarks/<b>/runs/<run>/` for each agent of a job into `staging`.
+/// Write `data/runs/<run>/` (run.json, results) and
+/// `trajectories/runs/<run>/` for each agent of a job into `staging`.
 /// Local paths are reduced to task names: the registry is public.
 async fn package_job(
   job : String,
   staging : String,
   benchmark? : String,
   only_agent? : String,
-) -> Array[(String, String, String)] {
+) -> Array[PackagedRun] {
   let meta = @json.parse(read(job + "/job.json"))
   guard meta is { "version": 1, "config": config, .. } else {
     fail("unsupported job version")
@@ -130,8 +173,21 @@ async fn package_job(
     }
   }
   let bench = match benchmark {
-    Some(b) => slugify(b)
-    None => benchmark_of(text("dataset"))
+    Some(b) => {
+      let b = slugify(b)
+      guard benchmark_ids.contains(b) else {
+        fail("unknown benchmark \{b} (one of: \{benchmark_ids.join(", ")})")
+      }
+      b
+    }
+    None =>
+      match benchmark_id(text("dataset")) {
+        Some(b) => b
+        None =>
+          fail(
+            "dataset \{dataset_variant(text("dataset"))} is not a MoonHarbor benchmark (one of: \{benchmark_ids.join(", ")})",
+          )
+      }
   }
   let images : Map[String, String] = Map([])
   if meta is { "agents": Array(agents), .. } {
@@ -150,9 +206,10 @@ async fn package_job(
     Some(h) if h.length() > 1 => Some(h)
     _ => None
   }
-  let runs : Map[String, String] = Map([])
-  let counts : Map[String, Int32] = Map([])
-  let written = []
+  // Pass 1: finished trials, grouped by agent.
+  let trials : Array[(String, @trial.Trial)] = []
+  let agents : Array[String] = []
+  let mut skipped_baseline = false
   for id in @fs.readdir(job + "/trials", sort=true) {
     let src = job + "/trials/" + id
     guard @fs.can_read(src + "/result.json") else { continue }
@@ -162,17 +219,59 @@ async fn package_job(
     if only_agent is Some(a) && a != trial.agent {
       continue
     }
-    let run_id = slugify(job_name + "-" + trial.agent)
-    let run_dir = "\{staging}/benchmarks/\{bench}/runs/\{run_id}"
-    if !runs.contains(trial.agent) {
-      runs[trial.agent] = run_id
-      @fs.mkdir(run_dir + "/trials", recursive=true)
-      written.push((bench, run_id, trial.agent))
+    if is_baseline(trial.agent) {
+      skipped_baseline = true
+      continue
     }
+    if !agents.contains(trial.agent) {
+      agents.push(trial.agent)
+    }
+    trials.push((id, trial))
+  }
+  guard !agents.is_empty() else {
+    if skipped_baseline {
+      fail("only baseline agents (oracle/nop); nothing to upload")
+    }
+    fail("no finished trials to upload")
+  }
+  // Two agents of one family in a job get their version in the run id.
+  let family_count : Map[String, Int32] = Map([])
+  for a in agents {
+    let (f, _) = agent_family(a)
+    family_count[f] = family_count.get(f).unwrap_or(0) + 1
+  }
+  let packaged : Map[String, PackagedRun] = Map([])
+  let counts : Map[String, Int32] = Map([])
+  let tasks : Map[String, Array[String]] = Map([])
+  for a in agents {
+    let (f, v) = agent_family(a)
+    let run_id = if family_count.get(f).unwrap_or(0) > 1 {
+      slugify(job_name + "-" + f + "-" + slugify(v))
+    } else {
+      slugify(job_name + "-" + f)
+    }
+    packaged[a] = {
+      benchmark: bench,
+      run_id,
+      agent: f,
+      agent_name: a,
+      trajectory_trials: [],
+    }
+    tasks[a] = []
+    @fs.mkdir("\{staging}/data/runs/\{run_id}/trials", recursive=true)
+  }
+  // Pass 2: write trials.
+  for entry in trials {
+    let (id, trial) = entry
+    let run = packaged[trial.agent]
+    let src = job + "/trials/" + id
     counts[trial.agent] = counts.get(trial.agent).unwrap_or(0) + 1
-    let dst = run_dir + "/trials/" + id
+    let dst = "\{staging}/data/runs/\{run.run_id}/trials/\{id}"
     @fs.mkdir(dst)
     let task = base_name(trial.task)
+    if !tasks[trial.agent].contains(task) {
+      tasks[trial.agent].push(task)
+    }
     // Task paths and the home folder are local details; the registry is public.
     let scrub = (s : String) => {
       let s = s.replace_all(old=trial.task, new=task)
@@ -185,33 +284,40 @@ async fn package_job(
       dst + "/result.json",
       scrub(ToJson::to_json({ ..trial, task, }).stringify()),
     )
-    for
-      name in [
-        "tests.json", "trajectory.json", "trajectory.jsonl", "instruction.md",
-      ] {
+    for name in ["tests.json", "instruction.md"] {
       let path = src + "/" + name
       guard @fs.can_read(path) else { continue }
-      let body = read(path)
-      if name.has_prefix("trajectory") && body.length() > max_upload_bytes {
-        println("note: \{id}/\{name} is over 8 MiB; not uploaded")
-        continue
+      @fs.write_file(dst + "/" + name, scrub(read(path)))
+    }
+    let tpath = src + "/trajectory.json"
+    if @fs.can_read(tpath) {
+      let body = read(tpath)
+      if body.length() > max_upload_bytes {
+        println("note: \{id}/trajectory.json is over 8 MiB; not uploaded")
+      } else {
+        let tdst = "\{staging}/trajectories/runs/\{run.run_id}/trials/\{id}"
+        @fs.mkdir(tdst, recursive=true)
+        @fs.write_file(tdst + "/trajectory.json", scrub(body))
+        run.trajectory_trials.push(id)
       }
-      @fs.write_file(dst + "/" + name, scrub(body))
     }
   }
-  guard !written.is_empty() else { fail("no finished trials to upload") }
-  for entry in written {
-    let (_, run_id, agent) = entry
-    let run_dir = "\{staging}/benchmarks/\{bench}/runs/\{run_id}"
-    let run : Json = {
-      "version": 1,
-      "id": run_id,
+  let out = []
+  for a in agents {
+    let run = packaged[a]
+    let (_, version) = agent_family(a)
+    let doc : Json = {
+      "version": 2,
+      "id": run.run_id,
       "benchmark": bench,
-      "agent": agent,
+      "agent": run.agent,
+      "agent_name": a,
+      "agent_version": version,
+      "agent_image": images.get(a).unwrap_or(""),
       "model": text("model"),
       "created_ms": created.to_double(),
       "job": job_name,
-      "trials": counts.get(agent).unwrap_or(0),
+      "tasks": Json::array(tasks[a].map(t => Json::string(t))),
       "config": {
         "samples": get("samples"),
         "steps": get("steps"),
@@ -222,12 +328,16 @@ async fn package_job(
         // Variable names only: values are never in job.json.
         "forward": get("forward"),
         "dataset": dataset_variant(text("dataset")),
-        "image": images.get(agent).unwrap_or(""),
       },
+      "trajectories": Json::null(),
     }
-    @fs.write_file(run_dir + "/run.json", run.stringify(indent=2) + "\n")
+    @fs.write_file(
+      "\{staging}/data/runs/\{run.run_id}/run.json",
+      doc.stringify(indent=2) + "\n",
+    )
+    out.push(run)
   }
-  written
+  out
 }
 
 ///|
@@ -246,7 +356,7 @@ async fn upload(
   }
   let runs = package_job(job, staging, benchmark?, only_agent?=agent)
   for r in runs {
-    println("Packaged \{r.2} → benchmarks/\{r.0}/runs/\{r.1}")
+    println("Packaged \{r.agent_name} → runs/\{r.run_id}")
   }
   if dry_run {
     println("Dry run: review \{staging}, then rerun without --dry-run.")
@@ -279,32 +389,27 @@ async fn upload(
   }
   let first = runs[0]
   let branch = if runs.length() == 1 {
-    "upload/\{first.1}"
+    "upload/\{first.run_id}"
   } else {
     "upload/" + slugify(base_name(job))
   }
   git_ok(checkout, ["checkout", "--quiet", "-B", branch, "origin/" + base])
   |> ignore
   for r in runs {
-    let target = "\{checkout}/benchmarks/\{r.0}/runs/\{r.1}"
+    let target = "\{checkout}/runs/\{r.run_id}"
     guard !@fs.exists(target) else {
-      fail("benchmarks/\{r.0}/runs/\{r.1} is already in the registry")
+      fail("runs/\{r.run_id} is already in the registry")
     }
   }
-  if !@fs.exists(checkout + "/benchmarks") {
-    @fs.mkdir(checkout + "/benchmarks")
+  if !@fs.exists(checkout + "/runs") {
+    @fs.mkdir(checkout + "/runs")
   }
-  guard @process.run("cp", [
-      "-R",
-      staging + "/benchmarks/.",
-      checkout + "/benchmarks/",
-    ]) ==
-    0 else {
+  guard @process.run("cp", ["-R", staging + "/data/.", checkout + "/"]) == 0 else {
     fail("copy into registry checkout failed")
   }
-  git_ok(checkout, ["add", "benchmarks"]) |> ignore
-  let names = runs.map(r => r.2).join(", ")
-  let title = "Add \{first.0} results: \{names}"
+  git_ok(checkout, ["add", "runs"]) |> ignore
+  let names = runs.map(r => r.agent_name).join(", ")
+  let title = "Add \{first.benchmark} results: \{names}"
   git_ok(checkout, ["commit", "--quiet", "-m", title]) |> ignore
   // Maintainers push a branch; others push to a fork.
   let mut head = branch
@@ -334,7 +439,7 @@ async fn upload(
       let body =
         $|Results uploaded with `moonharbor upload`.
         $|
-        $|Runs: \{runs.map(r => "benchmarks/\{r.0}/runs/\{r.1}").join(", ")}
+        $|Runs: \{runs.map(r => "runs/\{r.run_id}").join(", ")}
         $|
         $|Check locally with `hub check` before merging.
       let (code, out, err) = @process.collect_output("gh", [
