@@ -116,6 +116,10 @@ async fn push_trajectories(
         Some(t) => {
           let tmp = @fs.tmpdir(prefix="mh-hf-")
           defer @fs.rmdir(tmp, recursive=true)
+          @fs.write_file(tmp + "/header", "")
+          guard @process.run("chmod", ["600", tmp + "/header"]) == 0 else {
+            fail("chmod of the header file failed")
+          }
           @fs.write_file(tmp + "/header", "Authorization: Bearer \{t}\n")
           @process.collect_output("curl", [
             "-fsS",

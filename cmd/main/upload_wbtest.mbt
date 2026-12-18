@@ -327,7 +327,8 @@ async test "oversize trajectory uploads without trials" {
   let id = "1797000000000-abc-openseek"
   let shown = sh(bare, ["show", "upload/\{id}:runs/\{id}/run.json"])
   assert_true(
-    @json.parse(shown) is { "trajectories": { "trials": [], .. }, .. },
+    @json.parse(shown)
+    is { "trajectories": { "trials": [], "revision": "", .. }, .. },
   )
   assert_false(@fs.exists(store))
 }
