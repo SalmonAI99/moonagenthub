@@ -11,6 +11,7 @@ import {
   "moonharbor/platform/exporters/atif",
   "moonharbor/platform/viewer/terminal",
   "moonharbor/platform/viewer/web",
+  "moonbitlang/async",
   "moonbitlang/async/fs",
   "moonbitlang/async/process",
   "moonbitlang/core/env",
@@ -19,9 +20,5 @@ import {
   "moonbitlang/core/string",
   "moonbit-community/toml",
 }
-
-import {
-  "moonbitlang/async",
-} for "wbtest"
 
 pkgtype(kind: "executable")

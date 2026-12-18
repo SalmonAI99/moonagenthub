@@ -123,7 +123,7 @@ let app : @admiral.CliApp = {
       ),
       @admiral.command(
         name="view",
-        description="Browse local results in the MoonHarbor Hub (all jobs, or one)",
+        description="Build and serve the MoonHarbor Hub over local results (all jobs, or one), rebuilding on change",
         positionals=[job],
         options=[
           @admiral.int(
