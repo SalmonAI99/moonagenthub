@@ -412,8 +412,10 @@ async fn upload(
   } else {
     "upload/" + slugify(base_name(job))
   }
-  git_ok(checkout, ["checkout", "--quiet", "-B", branch, "origin/" + base])
+  // Drop leftovers of a failed earlier upload.
+  git_ok(checkout, ["checkout", "--quiet", "-f", "-B", branch, "origin/" + base])
   |> ignore
+  git_ok(checkout, ["clean", "-fdq"]) |> ignore
   // Refuse before anything is pushed anywhere.
   for r in runs {
     guard @fs.exists("\{checkout}/benchmarks/\{r.benchmark}/benchmark.toml") else {
@@ -466,11 +468,16 @@ async fn upload(
     }
   }
   let title = "Add \{first.benchmark} results: \{families.join(", ")}"
-  // Commit even when no git identity is configured.
-  let identity = if git(checkout, ["config", "user.email"]).0 == 0 {
-    []
-  } else {
-    ["-c", "user.name=moonharbor", "-c", "user.email=moonharbor@localhost"]
+  // Commit even when no git identity is configured; fill in only what is missing.
+  let identity = []
+  if git(checkout, ["config", "user.name"]).0 != 0 {
+    identity.push_iter(["-c", "user.name=moonharbor"].iter())
+  }
+  if git(checkout, ["config", "user.email"]).0 != 0 {
+    identity.push_iter(["-c", "user.email=moonharbor@localhost"].iter())
+  }
+  if !identity.is_empty() {
+    println("note: no git identity configured; committing as moonharbor")
   }
   git_ok(checkout, [..identity, "commit", "--quiet", "-m", title]) |> ignore
   // Maintainers push a branch; others push to a fork.

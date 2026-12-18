@@ -354,3 +354,25 @@ async test "benchmark missing from registry" {
   )
   assert_false(@fs.exists(store))
 }
+
+///|
+async test "leftovers in the checkout are cleaned" {
+  let root = @fs.tmpdir(prefix="mh-upload-")
+  defer @fs.rmdir(root, recursive=true)
+  let bare = seed_registry(root, true)
+  let job = fixture(root, "x/swe-agi-v4", ["moonharbor-openseek:0.9.2"])
+  let id = "1797000000000-abc-openseek"
+  guard @process.run("git", ["clone", "--quiet", bare, root + "/checkout"]) == 0 else {
+    fail("clone failed")
+  }
+  @fs.mkdir("\{root}/checkout/runs/\{id}", recursive=true)
+  @fs.write_file("\{root}/checkout/runs/\{id}/run.json", "stale")
+  upload(
+    job,
+    registry=bare,
+    registry_dir=root + "/checkout",
+    trajectories=root + "/store",
+  )
+  let shown = sh(bare, ["show", "upload/\{id}:runs/\{id}/run.json"])
+  assert_true(shown.contains("\"version\""))
+}

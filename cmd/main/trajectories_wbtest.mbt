@@ -8,6 +8,10 @@ test "trajectory store choice" {
   assert_eq(trajectory_store(Some("./x")), Dir("./x"))
   assert_eq(trajectory_store(Some("file:/tmp/x")), Dir("/tmp/x"))
   assert_eq(trajectory_store(Some("o/n")), HuggingFace("o/n"))
+  assert_eq(
+    trajectory_store(Some("")),
+    HuggingFace("SalmonAI99/moonharborhub-trajectories"),
+  )
 }
 
 ///|
@@ -32,4 +36,29 @@ async test "dir store" {
   assert_eq(r.dataset, "local")
   assert_eq(r.revision, "local")
   assert_true(@fs.exists(root + "/store/runs/r/trials/t1/trajectory.json"))
+}
+
+///|
+async test "hf token resolution" {
+  let root = @fs.tmpdir(prefix="mh-hf-")
+  defer @fs.rmdir(root, recursive=true)
+  @fs.mkdir(root + "/home/.cache/huggingface", recursive=true)
+  @fs.write_file(root + "/home/.cache/huggingface/token", "from-home\n")
+  @fs.mkdir(root + "/hfhome")
+  @fs.write_file(root + "/hfhome/token", "from-hfhome")
+  @fs.write_file(root + "/explicit", "from-path")
+  let home = Some(root + "/home")
+  assert_eq(hf_token(Some("env"), None, None, home), Some("env"))
+  assert_eq(hf_token(Some(""), None, None, home), Some("from-home"))
+  assert_eq(hf_token(None, None, None, home), Some("from-home"))
+  assert_eq(
+    hf_token(None, None, Some(root + "/hfhome"), home),
+    Some("from-hfhome"),
+  )
+  assert_eq(
+    hf_token(None, Some(root + "/explicit"), Some(root + "/hfhome"), home),
+    Some("from-path"),
+  )
+  assert_eq(hf_token(None, None, None, Some(root + "/nowhere")), None)
+  assert_eq(hf_token(None, None, None, None), None)
 }
