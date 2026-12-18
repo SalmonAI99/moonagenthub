@@ -21,11 +21,14 @@ upload path it will use, seeded with the existing local jobs as experiments.
 | --- | --- |
 | `SalmonAI99/moonharborhub` (empty today) | Site builder code (MoonBit), page templates/CSS/JS, blog posts, the Pages deploy workflow. |
 | `SalmonAI99/moonharborhub-submissions` (`git@github.com:SalmonAI99/moonharborhub-submissions.git`, empty today) | **Source of truth** for results: benchmarks, agents, runs. Changed only through merged pull requests. |
+| Hugging Face dataset (name to be chosen by the user; placeholder `moonharborhub-trajectories`) | **Trajectories** (logs) of every uploaded trial, too large for git and Pages. Referenced from the submissions repo by dataset name + commit. |
 | `moonharbor` (this repo) | `moonharbor upload` (opens PRs against submissions) and `moonharbor view` (local preview with the same builder). |
 
 ## Goals
 
 1. Static site on GitHub Pages, built from a checkout of the submissions repo.
+   Trajectories are not part of the site; the trial page loads them from the
+   Hugging Face dataset in the browser.
 2. Sections:
    - **Home**: benchmarks, agents, latest runs, link to blog.
    - **Benchmark page**: description, leaderboard of runs (agent, model, pass
@@ -43,8 +46,9 @@ upload path it will use, seeded with the existing local jobs as experiments.
      (how to run a benchmark with MoonHarbor and `moonharbor upload` it, what
      gets published, review process) and (b) an intro to the MoonHarbor
      project, framed around testing wasm agents.
-3. `moonharbor upload <job>` packages the job in the submissions layout and
-   opens a PR against `moonharborhub-submissions`.
+3. `moonharbor upload <job>` uploads the trajectories to the Hugging Face
+   dataset, then packages the small files in the submissions layout and opens a
+   PR against `moonharborhub-submissions`.
 4. `moonharbor view` builds the same site from local jobs and serves it on
    localhost.
 5. Existing local jobs (`.moonharbor/jobs`, 26 today) can be packaged as the
@@ -63,9 +67,10 @@ upload path it will use, seeded with the existing local jobs as experiments.
 
 ## Anti-goals
 
-- Never push to the real submissions repo or the real Pages site during
-  development/testing; use a local bare repo (`MOONHARBOR_REGISTRY`,
-  `MOONHARBOR_REGISTRY_DIR`). Seeding real jobs into the real repo happens
+- Never push to the real submissions repo, the real Hugging Face dataset or
+  the real Pages site during development/testing; use a local bare repo
+  (`MOONHARBOR_REGISTRY`, `MOONHARBOR_REGISTRY_DIR`) and a local directory
+  standing in for the dataset. Seeding real jobs into the real repo happens
   only after the user says so.
 - Never publish secrets or host paths: forwarded variables are recorded by
   name only; task paths and the home folder are rewritten, as upload does today.
@@ -93,11 +98,29 @@ agents/<agent>/README.md                   # intro: front matter (name, homepage
 runs/<run-id>/run.json                     # benchmark, agent, model, date, moonharbor version/commit, config, summary
 runs/<run-id>/trials/<trial-id>/result.json
 runs/<run-id>/trials/<trial-id>/tests.json
-runs/<run-id>/trials/<trial-id>/trajectory.json   # ATIF, if ≤ 8 MiB
 runs/<run-id>/trials/<trial-id>/instruction.md
 ```
 
 - Run ID: `<job-id>-<agent-family>`; a run ID already present is refused.
+- A CI check in the submissions repo validates PRs (layout, JSON parses, size
+  limits, no unknown files, trajectory references well-formed) by running the
+  builder in check mode.
+
+### Logs on Hugging Face (decided by the user: hybrid)
+
+- The dataset holds `runs/<run-id>/trials/<trial-id>/trajectory.json` (ATIF).
+  The raw `trajectory.jsonl` is not uploaded (my call, halves the size).
+- `run.json` records `trajectories: { "dataset": "<owner>/<name>", "revision":
+  "<commit sha>" }`, the dataset commit created by the upload, so a merged run
+  always points at fixed logs. The trial URL is
+  `https://huggingface.co/datasets/<owner>/<name>/resolve/<sha>/runs/<run>/trials/<trial>/trajectory.json`.
+- Upload order: push trajectories to Hugging Face first (needs an HF token, e.g.
+  `HF_TOKEN`), then open the GitHub PR with the resulting revision. A rejected
+  PR leaves orphan logs in the dataset; acceptable.
+- Upload rejects a single trajectory above a size cap (default 8 MiB, as today)
+  and records it as missing rather than failing the run.
+- The site works without Hugging Face; only the trajectory panel shows a
+  "could not load" message if it is unreachable.
 
 ### Benchmarks (decided by the user)
 
@@ -134,9 +157,6 @@ the benchmark's full task list is shown on the leaderboard labelled
   them and they are not seeded.
 - A run for an agent family with no `agents/<family>/README.md` adds a stub
   README in the same PR for the maintainer to fill in.
-- A CI check in the submissions repo validates PRs (layout, JSON parses, size
-  limits, no unknown files) by running the builder in check mode.
-
 ## Build and deploy (my call)
 
 - `hub build --data <submissions-checkout> --out <dir>` writes the site;
@@ -146,14 +166,16 @@ the benchmark's full task list is shown on the leaderboard labelled
   manually. It checks out both repos, builds, deploys to Pages.
 - The dispatch needs a token secret in the submissions repo with permission to
   dispatch on `moonharborhub`; the daily build is the fallback if it is missing.
-- Trajectories are copied into the site as JSON next to the trial page. If the
-  site approaches Pages' 1 GB limit, cap per-run size at upload time.
+- Trajectories are not copied into the site; the trial page fetches them from
+  the Hugging Face dataset at the recorded revision.
 
 ## Local view (my call)
 
 `moonharbor view [job…]` packages the selected jobs (default: all) into a temp
 submissions tree using the same code as `upload --dry-run`, runs the builder,
-and serves the output on 127.0.0.1:8080. It rebuilds when a job changes, so
+and serves the output on 127.0.0.1:8080. Locally, trajectories are served
+from the job folders rather than Hugging Face (the builder accepts a local
+trajectory base in place of the dataset URL). It rebuilds when a job changes, so
 running jobs show up. Its builder comes from `MOONHARBOR_HUB_SRC` (default
 `../moonharborhub`). `view --static` (single-file report) stays as it is.
 
